@@ -143,7 +143,7 @@ cp .env.example .env
 | --- | --- | --- |
 | `DATABASE_URL` | Postgres connection used by API + migrator | `postgres://apf:apf@db:5432/apartment_finance` |
 | `JWT_SECRET` | Signs session tokens issued after OTP verification | dev value — **rotate for prod** |
-| `SUPERADMIN_EMAIL` | Bootstrap admin whitelisted on first migration | `admin@example.com` |
+| `SUPERADMIN_EMAIL` | Bootstrap admin whitelisted on first migration | `admin@cgboulevard.com` |
 | `SMTP_USER` / `SMTP_PASS` | Gmail account used to send OTP emails | none — required |
 | `APP_URL` | Absolute URL used inside OTP emails | `http://localhost` |
 | `WEB_PORT` | Host port mapped to nginx container port 80 | `80` |
@@ -215,7 +215,7 @@ export const GUEST_SESSION = { email: "guest@prototype.local", role: "admin", ..
 When enabled:
 
 1. Open `http://localhost/login` (or `http://localhost:<WEB_PORT>/login`).
-2. Enter a whitelisted email (`admin@example.com`, `treasurer@example.com`, or `resident@example.com`).
+2. Enter a whitelisted email (`admin@cgboulevard.com`, `treasurer@example.com`, or `resident@example.com`).
 3. Check the inbox of the whitelisted Gmail address for the 6-digit OTP.
 4. Paste it back → the app stores a JWT in `localStorage` and the route guards let you in.
 5. Residents are blocked from `/admin/*` by the client `RouteGuard` **and** by the API role check.

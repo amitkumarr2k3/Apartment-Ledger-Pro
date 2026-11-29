@@ -62,7 +62,7 @@ docker compose up -d --build
 open http://localhost:8090
 ```
 
-Superadmin email defaults to `admin@example.com`. Log in → check the whitelisted Gmail inbox → paste OTP.
+Superadmin email defaults to `admin@cgboulevard.com`. Log in → check the whitelisted Gmail inbox → paste OTP.
 
 ### 3.2 Production hardening (checklist)
 

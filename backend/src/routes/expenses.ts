@@ -15,6 +15,7 @@ export async function routes(app: FastifyInstance) {
        LEFT JOIN vendors v ON v.id=t.vendor_id
        LEFT JOIN line_items li ON li.id=t.line_item_id
        WHERE t.community_id=$1
+         AND lower(c.name) NOT IN ('accounting adjustments', 'accounting adjustment')
        GROUP BY h.name, c.name, v.name, v.kind, li.name, t.period_month
        ORDER BY c.name, v.name, li.name, t.period_month`,
       [p.cid],
@@ -28,6 +29,7 @@ export async function routes(app: FastifyInstance) {
       `SELECT category_name AS name, SUM(amount_paise)::bigint AS total
        FROM mv_category_monthly
        WHERE community_id=$1 AND head_kind='expense'
+         AND lower(category_name) NOT IN ('accounting adjustments', 'accounting adjustment')
        GROUP BY category_name
        ORDER BY total DESC`,
       [p.cid],
@@ -44,6 +46,7 @@ export async function routes(app: FastifyInstance) {
                 ROW_NUMBER() OVER (PARTITION BY category_id ORDER BY month DESC) rn
          FROM mv_category_monthly
          WHERE community_id=$1 AND head_kind='expense'
+           AND lower(category_name) NOT IN ('accounting adjustments', 'accounting adjustment')
        ),
        cur AS (SELECT * FROM per WHERE rn=1),
        prev AS (SELECT category_id, AVG(amount_paise) avg3

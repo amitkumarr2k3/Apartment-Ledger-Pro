@@ -7,8 +7,9 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Bar, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis, Legend } from "recharts";
 import { SmartTooltipContent, getTooltipTrigger } from "@/components/smart-tooltip";
 import { inr, categoryMonthly, months12 } from "@/lib/finance-mock";
-import { useBalanceStrip, useMonthlyTotals, useIncomeTree, useWidgetVisibility } from "@/lib/hooks";
+import { useBalanceStrip, useIncomeTree, useExpenseTree, useWidgetVisibility } from "@/lib/hooks";
 import { Info } from "lucide-react";
+import { buildResidentMonthlyTotals, summarizeResidentFinancials, getContingencyFund, getContingencyMonthly } from "@/lib/resident-financials";
 
 const TOTAL_SQFT = 701591;
 
@@ -28,11 +29,12 @@ function Page() {
 function Inner() {
   const { sliceMonthly } = usePeriod();
   const { isWidgetVisible } = useWidgetVisibility("resident.balance");
-  const { data: monthlyTotals = [] } = useMonthlyTotals();
   const { data: balanceStrip = { opening: 0, income: 0, expense: 0, net: 0, closing: 0 } } = useBalanceStrip();
   const { data: incomeTree = [] } = useIncomeTree();
   const safeIncomeTree = incomeTree || [];
-  const period = sliceMonthly(monthlyTotals);
+  const { data: expenseTree = [] } = useExpenseTree();
+  const residentMonthlyTotals = buildResidentMonthlyTotals(safeIncomeTree, expenseTree || []);
+  const period = sliceMonthly(residentMonthlyTotals);
 
   // TRUE OPENING BALANCE -- supplied via CSV (head=reference, category=
   // "Opening Balance Reference") instead of relying on the balances table
@@ -65,9 +67,9 @@ function Inner() {
   // matching month labels, and take everything strictly before that.
   const periodStartMonth = period[0]?.month;
   const periodStartIdx = periodStartMonth
-    ? monthlyTotals.findIndex((m) => m.month === periodStartMonth)
+    ? residentMonthlyTotals.findIndex((m) => m.month === periodStartMonth)
     : -1;
-  const priorMonths = periodStartIdx >= 0 ? monthlyTotals.slice(0, periodStartIdx) : [];
+  const priorMonths = periodStartIdx >= 0 ? residentMonthlyTotals.slice(0, periodStartIdx) : [];
   const priorNet = priorMonths.reduce((s, m) => s + m.collection - m.expense, 0);
   const anchorOpening = hasTrueAnchor ? (trueOpeningAnchor as number) : balanceStrip.opening;
   let running = anchorOpening + priorNet;
@@ -79,9 +81,10 @@ function Inner() {
     running = closing;
     return { month: m.month, opening, income: m.collection, expense: m.expense, closing };
   });
-  const totalIncome = period.reduce((s, m) => s + m.collection, 0);
-  const totalExpense = period.reduce((s, m) => s + m.expense, 0);
-  const net = totalIncome - totalExpense;
+  const financials = summarizeResidentFinancials(period);
+  const totalIncome = financials.income;
+  const totalExpense = financials.expense;
+  const net = financials.net;
   const closingBal = period.length ? rangeOpening + net : balanceStrip.closing;
 
   // NEW INSIGHT: months of expense covered by the closing balance -- a
@@ -95,11 +98,7 @@ function Inner() {
   // DOES respect the filter, same split as on the Overview dashboard.
   const isContingencyRateReference = (name: string) => /contingency rate reference/i.test(name || "");
   const contingencyCategory = safeIncomeTree.find((c) => isContingencyRateReference(c.name));
-  const contingencyFullMonthly = contingencyCategory ? categoryMonthly(contingencyCategory) : [];
-  const contingencyCash = contingencyFullMonthly.reduce(
-    (sum, storedVal) => sum + ((storedVal || 0) / 100) * TOTAL_SQFT,
-    0,
-  );
+  const contingencyCash = getContingencyFund(safeIncomeTree);
   // FIX: previously used sliceMonthly(categoryMonthly(...))[i] and matched
   // it to rows[i] purely by ARRAY POSITION. categoryMonthly()'s output is
   // always aligned to the full months12 window, while rows/period come from
@@ -114,14 +113,11 @@ function Inner() {
   // Fix: look up each row's contingency amount by its actual month LABEL
   // instead of by array position -- this can never misalign regardless of
   // which months are actually present in either array.
-  const contingencyByMonth = new Map<string, number>();
-  if (contingencyCategory) {
-    const contingencyFull = categoryMonthly(contingencyCategory); // aligned to months12
-    months12.forEach((label, i) => contingencyByMonth.set(label, contingencyFull[i] ?? 0));
-  }
+  const contingencyMonthly = getContingencyMonthly(safeIncomeTree);
+  const contingencyByMonth = new Map(months12.map((label, index) => [label, contingencyMonthly[index] ?? 0]));
   let runningContingency = 0;
   const contingencyRows = rows.map((r) => {
-    const contingencyThisMonth = ((contingencyByMonth.get(r.month) ?? 0) / 100) * TOTAL_SQFT;
+    const contingencyThisMonth = contingencyByMonth.get(r.month) ?? 0;
     runningContingency += contingencyThisMonth;
     return { month: r.month, contingency_fund: contingencyThisMonth, cumulative_contingency: runningContingency };
   });
@@ -164,17 +160,17 @@ function Inner() {
                 <div
                   className="h-full bg-pink-400"
                   style={{ width: `${contingencyShareOfClosing}%` }}
-                  title={`Contingency reserve (ring-fenced): ${inr(contingencyCash)}`}
+                  title={`Contingency Fund: ${inr(contingencyCash)}`}
                 />
                 <div
                   className="h-full bg-cyan-400"
                   style={{ width: `${100 - contingencyShareOfClosing}%` }}
-                  title={`Unrestricted / freely usable: ${inr(unrestrictedClosing)}`}
+                  title={`Operating Cash: ${inr(unrestrictedClosing)}`}
                 />
               </div>
               <div className="flex items-center justify-between w-full mt-1 text-[9px] text-gray-500 leading-tight">
                 <span>● <span className="text-pink-500 font-medium">Contingency</span> {inr(contingencyCash)}</span>
-                <span><span className="text-cyan-600 font-medium">Unrestricted</span> {inr(unrestrictedClosing)} ●</span>
+                <span><span className="text-cyan-600 font-medium">Operating Cash</span> {inr(unrestrictedClosing)} ●</span>
               </div>
               <div className="mt-2 text-[9px] font-semibold text-pink-600 bg-pink-50 rounded px-2 py-1 leading-tight">
                 ⊆ Contingency Cash is part of Closing Balance -- not additional funds

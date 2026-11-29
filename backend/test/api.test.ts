@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { asksForDashboardFigure } from "../src/routes/assistant";
+import { answerFromManual, asksForDashboardFigure } from "../src/routes/assistant";
 
 // In-memory stand-in for Postgres so route, auth and RBAC wiring run without a database.
 const db = vi.hoisted(() => {
@@ -112,6 +112,23 @@ describe("dashboard assistant", () => {
   it("distinguishes figure requests from concept questions", () => {
     expect(asksForDashboardFigure("How much are the outstanding receivables?")).toBe(true);
     expect(asksForDashboardFigure("What does total income mean?")).toBe(false);
+  });
+
+  it("answers common page concepts directly from the manual", () => {
+    const answer = answerFromManual("What does expected collection mean?", "Overview");
+    expect(answer).toBeTruthy();
+    expect(answer?.toLowerCase()).toContain("expected");
+  });
+
+  it("returns no invented answer for unrelated questions", () => {
+    expect(answerFromManual("zzzz quantum tractor", "Overview")).toBeNull();
+  });
+
+  it("rejects oversized or blank assistant questions without calling Gemini", async () => {
+    const blank = await app.inject({ method: "POST", url: "/api/assistant/ask", headers: resident(), payload: { question: "   " } });
+    const oversized = await app.inject({ method: "POST", url: "/api/assistant/ask", headers: resident(), payload: { question: "a".repeat(1001) } });
+    expect(blank.statusCode).toBe(400);
+    expect(oversized.statusCode).toBe(400);
   });
 
   it("returns a local refusal for dashboard figure requests", async () => {
@@ -371,5 +388,20 @@ describe("chart annotations", () => {
     const res = await app.inject({ method: "DELETE", url: "/api/annotations", headers: superadmin(), payload: { chartKey: annotation.chartKey, pointKey: annotation.pointKey } });
     expect(res.statusCode).toBe(200);
     expect(db.query.mock.calls[0][1]).toEqual([COMMUNITY, annotation.chartKey, annotation.pointKey]);
+  });
+});
+
+describe("ETL upload kinds", () => {
+  it("accepts collection input alongside expense, receipt, and vendor", async () => {
+    const { ETLFileKind } = await import("../src/routes/admin.etl");
+    for (const kind of ["expense", "receipt", "collection", "vendor"]) {
+      expect(ETLFileKind.safeParse(kind).success).toBe(true);
+    }
+  });
+
+  it("rejects unsupported ETL input kinds", async () => {
+    const { ETLFileKind } = await import("../src/routes/admin.etl");
+    expect(ETLFileKind.safeParse("other").success).toBe(false);
+    expect(ETLFileKind.safeParse("").success).toBe(false);
   });
 });

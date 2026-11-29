@@ -205,7 +205,7 @@ export function FileUploadZone({
 
 /**
  * Specialized component for ETL file uploads
- * Handles expense, receipt, and vendor files
+ * Handles expense, receipt, collection, and vendor files
  */
 export function ETLFileUploadZone({
   onFilesSelected,
@@ -215,7 +215,7 @@ export function ETLFileUploadZone({
   disabled?: boolean;
 }) {
   const [files, setFiles] = useState<{ file: File; kind: string; id: string }[]>([]);
-  const [selectedKind, setSelectedKind] = useState<"expense" | "receipt" | "vendor" | null>(null);
+  const [selectedKind, setSelectedKind] = useState<"expense" | "receipt" | "collection" | "vendor" | null>(null);
 
   const handleFileSelected = (selectedFiles: File[]) => {
     if (!selectedKind || selectedFiles.length === 0) {
@@ -244,6 +244,7 @@ export function ETLFileUploadZone({
     const icons: Record<string, React.ReactNode> = {
       expense: "📊",
       receipt: "📄",
+      collection: "🏦",
       vendor: "🏢",
     };
     return icons[kind] ?? "📁";
@@ -251,8 +252,8 @@ export function ETLFileUploadZone({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-3 gap-2">
-        {(["expense", "receipt", "vendor"] as const).map((kind) => (
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {(["expense", "receipt", "collection", "vendor"] as const).map((kind) => (
           <Button
             key={kind}
             variant={selectedKind === kind ? "default" : "outline"}

@@ -17,8 +17,9 @@ import {
 import { SmartTooltipContent, getTooltipTrigger } from "@/components/smart-tooltip";
 import { ProcurementInfo } from "@/components/procurement-info";
 import { inr, categoryMonthly, months12, type Category } from "@/lib/finance-mock";
-import { useBalanceStrip, useMonthlyTotals, useIncomeTree, useExpenseTree, useWidgetVisibility } from "@/lib/hooks";
+import { useBalanceStrip, useIncomeTree, useExpenseTree, useWidgetVisibility } from "@/lib/hooks";
 import { Info, Settings2, ChevronDown, ChevronUp, RotateCcw } from "lucide-react";
+import { buildResidentMonthlyTotals, getDefaulterPendingReceivables, getExpectedMaintenanceTotal, getMaintenanceMonthly } from "@/lib/resident-financials";
 
 // ---------------------------------------------------------------------------
 // v4: restores the Configuration panel, the 3-tile KPI row, and the full
@@ -97,10 +98,10 @@ const isContingencyRateReference = (name: string) => /contingency\s*rate\s*refer
 
 function Inner() {
   const { isWidgetVisible } = useWidgetVisibility("resident.forecasting");
-  const { data: monthlyTotals = [] } = useMonthlyTotals();
   const { data: balanceStrip = { opening: 0, income: 0, expense: 0, net: 0, closing: 0 } } = useBalanceStrip();
   const { data: incomeTree = [] } = useIncomeTree();
   const { data: expenseTree = [] } = useExpenseTree();
+  const residentMonthlyTotals = buildResidentMonthlyTotals(incomeTree || [], expenseTree || []);
 
   // -- Configuration: methodology, restored per feedback --
   const [configOpen, setConfigOpen] = useState(false);
@@ -151,9 +152,9 @@ function Inner() {
   }, []);
 
   const actualByMonth = useMemo(() => {
-    const map = new Map((monthlyTotals as any[]).map((m) => [m.month, m]));
+    const map = new Map((residentMonthlyTotals as any[]).map((m) => [m.month, m]));
     return fyMonths.map((fm) => (fm.date.getTime() >= currentRealMonthStart.getTime() ? undefined : map.get(fm.label)));
-  }, [fyMonths, monthlyTotals, currentRealMonthStart]);
+  }, [fyMonths, residentMonthlyTotals, currentRealMonthStart]);
 
   const lastCompletedIdx = useMemo(() => {
     let idx = -1;
@@ -326,7 +327,7 @@ function Inner() {
     const fyStartDate = fyMonths[0]?.date;
     if (!fyStartDate) return anchor;
 
-    const parsedActuals = (monthlyTotals as any[])
+    const parsedActuals = (residentMonthlyTotals as any[])
       .map((m) => ({ m, d: parseMonthLabel(m.month) }))
       .filter((x): x is { m: any; d: Date } => x.d !== null)
       // Exclude the current, still-in-progress month -- same rule as
@@ -361,37 +362,27 @@ function Inner() {
     return anchor + realNet + bridgeNet; // case (b) when bridgeNet ends up 0, case (c) otherwise
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    monthlyTotals, fyMonths, balanceStrip.opening, hasTrueAnchor, trueOpeningAnchor, defaultFyStart,
+    residentMonthlyTotals, fyMonths, balanceStrip.opening, hasTrueAnchor, trueOpeningAnchor, defaultFyStart,
     maintenanceRate, collectionPct, interestPct, inflationPct, incomeLevers, expenseLevers, combineMode, inflationScope,
     currentRealMonthStart,
   ]);
 
-  // OUTSTANDING RECEIVABLES -- pulled directly from the exact same
-  // real, all-time figure Overview shows (no new calculation invented
-  // here): the latest recorded "Previous Arrears Brought Forward" entry,
-  // taken at face value. Paired with its % of all-time total Expected
-  // Collection so there's a sense of scale, not just a raw rupee figure.
+  // DEFAULTER PENDING RECEIVABLES -- uses the same all-time formula as
+  // Overview and Income Visibility: Expected Collection Reference less
+  // Maintenance Charge receipts, never a summed arrears snapshot.
   const isLiabilityCategoryName = (name: string) => /outstanding|arrears|default/i.test(name || "");
   const isPreviousArrearsBF = (s: string) => (s || "").trim().toLowerCase() === "previous arrears brought forward";
   const isExpectedCollectionReferenceName = (name: string) => /expected collection reference/i.test(name || "");
 
-  const cumulativeOutstandingReceivables = useMemo(() => {
-    let bfRaw: number[] = [];
-    (incomeTree as Category[]).filter((c) => isLiabilityCategoryName(c.name)).forEach((c) => {
-      (c.vendors || []).forEach((v) => {
-        (v.items || []).forEach((it) => {
-          if (isPreviousArrearsBF(it.name)) {
-            const monthly = it.monthly || [];
-            bfRaw = bfRaw.length === 0 ? [...monthly] : bfRaw.map((val, idx) => val + (monthly[idx] ?? 0));
-          }
-        });
-      });
-    });
-    for (let idx = bfRaw.length - 1; idx >= 0; idx--) {
-      if (bfRaw[idx]) return bfRaw[idx];
-    }
-    return 0;
-  }, [incomeTree]);
+  const totalMaintenanceExpected = useMemo(
+    () => getExpectedMaintenanceTotal(incomeTree as Category[]),
+    [incomeTree],
+  );
+  const totalMaintenanceCollected = useMemo(
+    () => getMaintenanceMonthly(incomeTree as Category[]).reduce((sum, value) => sum + value, 0),
+    [incomeTree],
+  );
+  const cumulativeOutstandingReceivables = getDefaulterPendingReceivables(totalMaintenanceExpected, totalMaintenanceCollected);
 
   const totalExpectedCollectionAllTime = useMemo(() => {
     const cat = (incomeTree as Category[]).find((c) => isExpectedCollectionReferenceName(c.name));
@@ -411,7 +402,7 @@ function Inner() {
   // matter which FY they're browsing.
   const todaySnapshot = useMemo(() => {
     const anchor = hasTrueAnchor ? (trueOpeningAnchor as number) : (balanceStrip.opening || 0);
-    const parsedActuals = (monthlyTotals as any[])
+    const parsedActuals = (residentMonthlyTotals as any[])
       .map((m) => ({ m, d: parseMonthLabel(m.month) }))
       .filter((x): x is { m: any; d: Date } => x.d !== null)
       // Exclude the current, still-in-progress month -- same rule as
@@ -430,7 +421,7 @@ function Inner() {
       anchor,
       asOfLabel: lastActual.m.month as string,
     };
-  }, [monthlyTotals, hasTrueAnchor, trueOpeningAnchor, balanceStrip.opening, currentRealMonthStart]);
+  }, [residentMonthlyTotals, hasTrueAnchor, trueOpeningAnchor, balanceStrip.opening, currentRealMonthStart]);
 
   const { rows: monthRows, mixByCategory } = useMemo(() => {
     let opening = fyOpeningBalance;
@@ -663,7 +654,7 @@ function Inner() {
               </div>
             </div>
             <div>
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Outstanding Receivables</div>
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Defaulter Pending Receivables</div>
               <div className="text-lg font-black truncate">{inr(cumulativeOutstandingReceivables)}</div>
               <div className="text-[11px] text-muted-foreground mt-0.5 leading-tight">
                 Same cumulative figure as Overview ·{" "}

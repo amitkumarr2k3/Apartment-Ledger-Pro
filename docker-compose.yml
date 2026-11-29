@@ -20,7 +20,7 @@ services:
     command: ["sh", "./docker-entrypoint.sh", "migrate"]
     environment:
       DATABASE_URL: postgres://apf:apf@db:5432/apartment_finance
-      SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-admin@example.com}
+      SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-admin@cgboulevard.com}
     depends_on:
       db: { condition: service_healthy }
 
@@ -31,7 +31,7 @@ services:
     command: ["sh", "./docker-entrypoint.sh", "seed"]
     environment:
       DATABASE_URL: postgres://apf:apf@db:5432/apartment_finance
-      SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-admin@example.com}
+      SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-admin@cgboulevard.com}
       SUPERADMIN_PASSWORD: ${SUPERADMIN_PASSWORD:?SUPERADMIN_PASSWORD must be set}
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -73,7 +73,7 @@ services:
       #FROM_EMAIL: "noreply@yourdomain.com"
       # ───────────────────────────────────────────────────────────────────────
       APP_URL: ${APP_URL:-http://localhost}
-      SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-admin@example.com}
+      SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-admin@cgboulevard.com}
       AUTH_ENABLED: "true"
       NODE_ENV: ${NODE_ENV:-development}
     volumes:

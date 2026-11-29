@@ -16,7 +16,7 @@ export type Session = {
 
 const SESSION_KEY = "apf.session";
 const OTP_KEY = "apf.otp";           // { email, code, expiresAt }
-const SUPERADMIN = "admin@example.com"; // matches backend SUPERADMIN_EMAIL default
+const SUPERADMIN = "admin@cgboulevard.com"; // matches backend SUPERADMIN_EMAIL default
 
 type StoredOtp = { email: string; code: string; expiresAt: number };
 
@@ -103,7 +103,7 @@ export async function signInWithPassword(email: string, password: string):
     // ONLY as an httpOnly cookie set by the server, unreadable by client JS
     // (and therefore by any XSS). j.token is still present in the response
     // during the migration but intentionally unused here.
-    // FIX (2026-08-15): removed the hardcoded "admin@example.com" fallback.
+    // FIX (2026-08-15): removed the hardcoded "admin@cgboulevard.com" fallback.
     // The backend's user_roles table (seeded durably at bootstrap, see
     // seed.js) is the single source of truth -- trust `roles` as returned.
     // Role is no longer collapsed to a binary admin/resident either:

@@ -75,3 +75,63 @@ Resident dashboard visibility is enforced twice:
 Every login writes `audit_log(action='login', entity='auth', ip, user_agent)`.
 Every mutating admin call writes an entry inside the same transaction as the
 change, so audit and data are consistent.
+
+## Bulk resident import
+
+The backend utility reads an `.xlsx` workbook, defaults to the `Sheet1` tab,
+and accepts `Unit No`, `Owners Name`, and `Email ID 1` (or equivalent
+`flat_code`, `name`, and `email`) columns. It normalises emails, reactivates
+revoked records, assigns every accepted address the `resident` role, creates
+or links flat records, and updates roles for residents who have already signed
+in. New resident accounts are still created at their first OTP login.
+
+After production image deployment, a superadmin can use **Residents → Mass
+upload workbook** in the application. The `.xlsx` file is sent directly to the
+backend and committed to the target community in one transaction; it is not
+stored in or baked into the application image.
+
+For an operational CLI, the compiled utility is also included in the backend
+production image:
+
+```sh
+npm --prefix backend run import:residents -- /path/to/residents.xlsx --dry-run
+npm --prefix backend run import:residents -- /path/to/residents.xlsx --community "CG Boulevard"
+```
+
+In a container deployment, copy/mount the workbook into the API container and
+run the compiled command with the container's `DATABASE_URL`.
+
+The apply operation is transactional and audited. Invalid emails and repeated
+emails are reported; repeated emails retain the first workbook occurrence.
+Set `--sheet <name>` when the resident list is on a different worksheet.
+
+## One-time user cleanup in production
+
+The backend production image includes `pg_dump`. Run this once from a shell in
+the API container before importing the final workbook. It first creates a full
+custom-format database backup, refuses to proceed unless the retained account
+is a real `superadmin`, and then transactionally deletes every other
+`users`/`allowed_emails` record while clearing old flat owner emails:
+
+```sh
+mkdir -p /backups
+KEEP_SUPERADMIN_EMAIL=admin@cgboulevard.com \
+BACKUP_DIR=/backups \
+npm run cleanup:users
+```
+
+Mount `/backups` to persistent storage so the backup survives container
+replacement. The command prints the backup path and deletion counts. The
+corresponding SQL inside the transaction is equivalent to:
+
+```sql
+BEGIN;
+DELETE FROM allowed_emails WHERE lower(email) <> 'admin@cgboulevard.com';
+UPDATE flats SET owner_email = NULL
+ WHERE lower(COALESCE(owner_email, '')) <> 'admin@cgboulevard.com';
+DELETE FROM users WHERE lower(email) <> 'admin@cgboulevard.com';
+COMMIT;
+```
+
+Restore with `pg_restore --clean --if-exists --dbname "$DATABASE_URL"
+/path/to/before-user-cleanup-*.dump` after stopping application writers.

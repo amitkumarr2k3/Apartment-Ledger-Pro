@@ -17,7 +17,7 @@ export type JwtPayload = {
 // defaults to auth REQUIRED -- the old default of "false" meant a
 // missing env var silently disabled all authentication.
 const AUTH_ENABLED = (process.env.AUTH_ENABLED ?? "true").toLowerCase() !== "false";
-const SUPERADMIN_EMAIL = (process.env.SUPERADMIN_EMAIL || "admin@example.com").toLowerCase();
+const SUPERADMIN_EMAIL = (process.env.SUPERADMIN_EMAIL || "admin@cgboulevard.com").toLowerCase();
 
 // SECURITY: the cookie's Secure flag is now an EXPLICIT toggle, not tied to
 // NODE_ENV. Reason: NODE_ENV=production commonly gets set for perf/logging

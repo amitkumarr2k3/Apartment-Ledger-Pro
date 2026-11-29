@@ -45,17 +45,27 @@ function Page() {
   const hasToken = useStoredAuth();
 
   // Fetch ETL sessions — disabled during SSR (no localStorage on server)
-  const { data: sessionsData, isLoading: isLoadingSessions } = useQuery({
+  const { data: sessionsData, isLoading: isLoadingSessions, isFetching: isFetchingSessions, isError: isSessionsError, refetch: refetchSessions } = useQuery({
     queryKey: ["etl-sessions"],
     enabled: hasToken,
     queryFn: async () => {
-      const res = await fetch("/api/admin/etl/sessions", {
-        headers: authHeader(),
-      });
-      if (!res.ok) throw new Error("Failed to fetch sessions");
-      return res.json();
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 15_000);
+      try {
+        const res = await fetch("/api/admin/etl/sessions", {
+          headers: authHeader(),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`Failed to fetch processing history (${res.status})`);
+        return res.json();
+      } finally {
+        window.clearTimeout(timeout);
+      }
     },
-    refetchInterval: 5000,
+    staleTime: 30_000,
+    refetchOnMount: "always",
+    refetchInterval: 30_000,
+    retry: 2,
   });
 
   // ETL upload mutation
@@ -117,7 +127,7 @@ function Page() {
         {/* Header */}
         <div>
           <h1 className="text-3xl font-bold">ETL Integration</h1>
-          <p className="text-muted-foreground">Upload and process expense, receipt, and vendor files</p>
+          <p className="text-muted-foreground">Upload and process expense, receipt, collection, and vendor files</p>
         </div>
 
         {/* Info Alert */}
@@ -125,8 +135,8 @@ function Page() {
           <Info className="h-4 w-4" />
           <AlertTitle>Automated ETL Processing</AlertTitle>
           <AlertDescription>
-            Upload your expense analysis, receipt analysis, and vendor list files. The system will
-            automatically transform them according to your configuration and import the results.
+            Upload expense analysis, receipt analysis, collection/SQFT, and vendor list files. The system runs
+            the ETL transform automatically and imports the generated transactions after successful processing.
           </AlertDescription>
         </Alert>
 
@@ -152,7 +162,7 @@ function Page() {
               <CardHeader>
                 <CardTitle>Upload ETL Files</CardTitle>
                 <CardDescription>
-                  Select files for each type: Expense Analysis, Receipt Analysis, and Vendor List
+                  Select files for Expense Analysis, Receipt Analysis, Collection/SQFT Report, and Vendor List
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-6">
@@ -239,11 +249,25 @@ function Page() {
           <TabsContent value="history" className="space-y-4">
             <Card>
               <CardHeader>
-                <CardTitle>Processing History</CardTitle>
-                <CardDescription>Recent ETL processing sessions</CardDescription>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <CardTitle>Processing History</CardTitle>
+                    <CardDescription>Recent ETL sessions are stored in the database and remain available after logout and login</CardDescription>
+                  </div>
+                  <Button variant="outline" size="sm" onClick={() => refetchSessions()} disabled={!hasToken || isFetchingSessions}>
+                    {isFetchingSessions ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                    Refresh
+                  </Button>
+                </div>
               </CardHeader>
               <CardContent>
-                {isLoadingSessions ? (
+                {isSessionsError ? (
+                  <Alert variant="destructive">
+                    <AlertCircle className="h-4 w-4" />
+                    <AlertTitle>Could not load processing history</AlertTitle>
+                    <AlertDescription>Use Refresh to try again. Previously completed ETL sessions remain stored in the database.</AlertDescription>
+                  </Alert>
+                ) : isLoadingSessions ? (
                   <div className="flex justify-center py-8">
                     <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
                   </div>
@@ -284,7 +308,11 @@ function Page() {
                               })}
                             </TableCell>
                             <TableCell>
-                              {session.error_message ? (
+                              {session.status === "partial" ? (
+                                <span className="text-xs text-amber-700">
+                                  {session.committed_rows ?? 0} imported, {session.failed_rows ?? 0} failed of {session.row_count ?? 0}
+                                </span>
+                              ) : session.error_message ? (
                                 <span className="text-xs text-red-600">
                                   {session.error_message.substring(0, 50)}...
                                 </span>
@@ -338,7 +366,7 @@ function Page() {
 
             <div>
               <h4 className="font-medium text-sm mb-2">Supported File Types</h4>
-              <div className="grid grid-cols-3 gap-2 text-sm">
+              <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
                 <div>
                   <p className="font-medium">Expense Files</p>
                   <p className="text-muted-foreground">Expense analysis sheets</p>
@@ -346,6 +374,10 @@ function Page() {
                 <div>
                   <p className="font-medium">Receipt Files</p>
                   <p className="text-muted-foreground">Receipt analysis sheets</p>
+                </div>
+                <div>
+                  <p className="font-medium">Collection Files</p>
+                  <p className="text-muted-foreground">Collection and SQFT reports</p>
                 </div>
                 <div>
                   <p className="font-medium">Vendor Files</p>
@@ -362,27 +394,35 @@ function Page() {
 
 function StatusBadge({ status }: { status: string }) {
   const config = {
-    completed: {
+    committed: {
       icon: CheckCircle2,
+      label: "Completed",
       className: "bg-emerald-50 text-emerald-700 border-emerald-200",
     },
-    processing: {
+    partial: {
+      icon: AlertTriangle,
+      label: "Completed with errors",
+      className: "bg-amber-50 text-amber-700 border-amber-200",
+    },
+    staged: {
       icon: Clock,
+      label: "Processing",
       className: "bg-blue-50 text-blue-700 border-blue-200",
     },
     failed: {
       icon: AlertTriangle,
+      label: "Failed",
       className: "bg-red-50 text-red-700 border-red-200",
     },
   };
 
-  const cfg = config[status as keyof typeof config] || config.processing;
+  const cfg = config[status as keyof typeof config] ?? config.staged;
   const Icon = cfg.icon;
 
   return (
     <Badge variant="outline" className={cfg.className}>
       <Icon className="inline h-3 w-3 mr-1" />
-      {status}
+      {cfg.label}
     </Badge>
   );
 }

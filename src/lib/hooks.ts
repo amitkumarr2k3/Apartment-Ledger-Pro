@@ -248,7 +248,7 @@ export function useVendorRanking() {
 }
 
 // ---- normalisers ----
-const paiseToRupees = (n: unknown) => Math.round(Number(n ?? 0) / 100);
+const paiseToRupees = (n: unknown) => Number(n ?? 0) / 100;
 
 function hasPaiseTotal(rows: any[]): boolean {
   return Array.isArray(rows) && rows.length > 0 && rows.some((r) => r && typeof r === "object" && "total" in r);
@@ -511,7 +511,7 @@ function authHeaders(): RequestInit {
   return {};
 }
 
-function buildTree(rows: any[]): mock.Category[] {
+export function buildTree(rows: any[]): mock.Category[] {
   // Use mock.months12 as the canonical month index so that sliceMonthly (which
   // assumes numeric monthly[] arrays are aligned to months12) works correctly.
   const orderedMonths = mock.months12;
@@ -528,7 +528,7 @@ function buildTree(rows: any[]): mock.Category[] {
     if (!li) { li = { name: liName, monthly: new Array(orderedMonths.length).fill(0) }; vend.items.push(li); }
     const label = isoMonthToLabel(r.month);
     const idx = orderedMonths.indexOf(label);
-    if (idx >= 0) li.monthly[idx] = paiseToRupees(r.amount);
+    if (idx >= 0) li.monthly[idx] += paiseToRupees(r.amount);
   }
-  return Array.from(byCat.values());
+  return Array.from(byCat.values()).filter((category) => !/^accounting adjustments?$/i.test(category.name));
 }

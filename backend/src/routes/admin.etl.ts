@@ -10,7 +10,7 @@ import {
 import { audit } from "../audit";
 import { parse } from "csv-parse/sync";
 
-const ETLFileKind = z.enum(["expense", "receipt", "vendor"]);
+export const ETLFileKind = z.enum(["expense", "receipt", "collection", "vendor"]);
 type ETLFileKindValue = z.infer<typeof ETLFileKind>;
 
 export async function routes(app: FastifyInstance) {
@@ -18,7 +18,7 @@ export async function routes(app: FastifyInstance) {
   app.addHook("preHandler", app.requireRole(["admin", "superadmin"]));
 
   /**
-   * Upload ETL files (expense, receipt, vendor)
+   * Upload ETL files (expense, receipt, collection, vendor)
    * POST /admin/etl/upload
    * Multipart form with files
    */
@@ -38,7 +38,7 @@ export async function routes(app: FastifyInstance) {
               .code(400)
               .send({
                 error: "invalid_file_type",
-                message: "File type must be 'expense', 'receipt', or 'vendor'",
+                message: "File type must be 'expense', 'receipt', 'collection', or 'vendor'",
               });
           }
 
@@ -219,7 +219,10 @@ export async function routes(app: FastifyInstance) {
          jsonb_build_array(filename) AS input_files,
          status,
          error AS error_message,
-         created_at
+         created_at,
+         row_count,
+         (SELECT COUNT(*)::int FROM import_staging s WHERE s.batch_id = import_batches.id AND s.error IS NULL) AS committed_rows,
+         (SELECT COUNT(*)::int FROM import_staging s WHERE s.batch_id = import_batches.id AND s.error IS NOT NULL AND s.error NOT LIKE 'DUPLICATE:%') AS failed_rows
        FROM import_batches
        WHERE community_id = $1
          AND kind = 'transactions'

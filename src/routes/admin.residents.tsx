@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { PortalShell } from "@/components/portal-shell";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,7 +12,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { seedResidents, type ResidentRow } from "@/lib/finance-mock";
 import { getSession } from "@/lib/session";
-import { Pencil, Plus, ShieldOff, ShieldCheck, Search, MailCheck } from "lucide-react";
+import { Pencil, Plus, ShieldOff, ShieldCheck, Search, MailCheck, Upload } from "lucide-react";
+import { ResidentImportReport, type ResidentImportReportData } from "@/components/resident-import-report";
 import { toast } from "sonner";
 import { useShowMockData, NoDbData } from "@/components/mock-gate";
 
@@ -62,6 +63,15 @@ async function createResident(body: { email: string; name: string; flat_code: st
   return r.json();
 }
 
+async function uploadResidentWorkbook(file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  const r = await fetch("/api/admin/residents/bulk-import", { method: "POST", body: form });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body?.message ?? body?.error ?? String(r.status));
+  return body;
+}
+
 async function patchResident(email: string, patch: Record<string, unknown>) {
   const r = await fetch(`/api/admin/residents/${encodeURIComponent(email)}`, {
     method: "PATCH",
@@ -75,6 +85,8 @@ async function patchResident(email: string, patch: Record<string, unknown>) {
 // ── Draft shape ──────────────────────────────────────────────────────────────
 const emptyDraft = { email: "", name: "", flat: "", role: "resident" as "resident" | "admin" | "superadmin" };
 type Draft = { email: string; name: string; flat: string; role: "resident" | "admin" | "superadmin" };
+
+type ResidentImportResult = ResidentImportReportData;
 
 // ── Page ─────────────────────────────────────────────────────────────────────
 function Page() {
@@ -119,6 +131,7 @@ function MockView() {
 // ── Live view (authenticated, real DB) ───────────────────────────────────────
 function LiveView() {
   const qc = useQueryClient();
+  const [importResult, setImportResult] = useState<ResidentImportResult | null>(null);
   const { data, isLoading, isError } = useQuery({
     queryKey: ["residents"],
     queryFn: fetchResidents,
@@ -135,6 +148,19 @@ function LiveView() {
     mutationFn: ({ email, patch }: { email: string; patch: Record<string, unknown> }) => patchResident(email, patch),
     onSuccess: () => invalidate(),
     onError: (e: Error) => toast.error(`Failed: ${e.message}`),
+  });
+  const bulkMut = useMutation({
+    mutationFn: uploadResidentWorkbook,
+    onSuccess: (result, file) => {
+      const issues = result.summary.invalid + result.summary.duplicates;
+      const report = { ...result, filename: file.name } as ResidentImportResult;
+      setImportResult(report);
+      toast.success(`Imported ${result.inserted} new and updated ${result.updated} residents${issues ? `; ${issues} rows need review` : ""}.`, {
+        action: issues ? { label: "View errors", onClick: () => setImportResult(report) } : undefined,
+      });
+      invalidate();
+    },
+    onError: (e: Error) => toast.error(`Resident import failed: ${e.message}`),
   });
 
   if (isLoading) return <p className="text-sm text-muted-foreground py-8 text-center">Loading residents…</p>;
@@ -161,7 +187,17 @@ function LiveView() {
     toast.info(`Ask ${r.email} to use the OTP sign-in flow — a 6-digit code will be sent on their next attempt.`);
   }
 
-  return <ResidentTable rows={data ?? []} onSave={onSave} onToggleRevoke={onToggleRevoke} onResend={onResend} />;
+  return <>
+    <ResidentTable
+      rows={data ?? []}
+      onSave={onSave}
+      onToggleRevoke={onToggleRevoke}
+      onResend={onResend}
+      onBulkImport={(file) => bulkMut.mutate(file)}
+      bulkImportPending={bulkMut.isPending}
+    />
+    <ResidentImportReport result={importResult} onClose={() => setImportResult(null)} />
+  </>;
 }
 
 // ── Shared table + dialog ─────────────────────────────────────────────────────
@@ -170,13 +206,18 @@ function ResidentTable({
   onSave,
   onToggleRevoke,
   onResend,
+  onBulkImport,
+  bulkImportPending = false,
 }: {
   rows: AdminResidentRow[];
   onSave: (editing: AdminResidentRow | null, draft: Draft) => void;
   onToggleRevoke: (r: AdminResidentRow) => void;
   onResend: (r: AdminResidentRow) => void;
+  onBulkImport?: (file: File) => void;
+  bulkImportPending?: boolean;
 }) {
   const [q, setQ] = useState("");
+  const workbookInput = useRef<HTMLInputElement>(null);
   const [statusFilter, setStatusFilter] = useState("all");
   const [roleFilter, setRoleFilter] = useState("all");
   const [open, setOpen] = useState(false);
@@ -234,7 +275,27 @@ function ResidentTable({
       <Card>
         <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <CardTitle className="text-base">Residents</CardTitle>
-          <Button size="sm" onClick={startCreate}><Plus className="h-4 w-4 mr-1" /> Invite / whitelist</Button>
+          <div className="flex flex-wrap gap-2">
+            {onBulkImport && (
+              <>
+                <input
+                  ref={workbookInput}
+                  type="file"
+                  accept=".xlsx"
+                  className="hidden"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (file) onBulkImport(file);
+                    event.target.value = "";
+                  }}
+                />
+                <Button size="sm" variant="outline" disabled={bulkImportPending} onClick={() => workbookInput.current?.click()}>
+                  <Upload className="h-4 w-4 mr-1" /> {bulkImportPending ? "Importing…" : "Mass upload workbook"}
+                </Button>
+              </>
+            )}
+            <Button size="sm" onClick={startCreate}><Plus className="h-4 w-4 mr-1" /> Invite / whitelist</Button>
+          </div>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid gap-2 sm:grid-cols-4">
@@ -279,7 +340,7 @@ function ResidentTable({
                 {filtered.map((r) => (
                   <TableRow key={r.id}>
                     <TableCell className="font-mono text-xs">{r.email}</TableCell>
-                    <TableCell>{r.name}</TableCell>
+                    <TableCell className="max-w-[280px] whitespace-normal break-words align-top" title={r.name}>{r.name}</TableCell>
                     <TableCell className="text-xs">{r.flat || "—"}</TableCell>
                     <TableCell>
                       <Badge variant="outline" className={

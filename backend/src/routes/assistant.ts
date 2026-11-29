@@ -8,9 +8,11 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash";
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 
 const AskBody = z.object({
-  question: z.string().min(1),
-  currentView: z.string().optional(),
+  question: z.string().trim().min(1).max(1000),
+  currentView: z.string().trim().max(200).optional(),
 });
+
+const REQUEST_TIMEOUT_MS = 12_000;
 
 const directQuantityRequest = /\bhow (?:much|many)\b/i;
 const commandedFigureRequest = /\b(?:show|tell|give|provide|fetch|read|calculate|display)\s+(?:me\s+)?(?:the\s+)?(?:(?:current|latest|exact|total)\s+)?(?:amount|numeric value|value|figure|figures|number|total|balance|percentage|percent|rate|income|expenses?|collections?|receivables?|surplus|reserves?|corpus|maintenance)\b/i;
@@ -27,6 +29,21 @@ function buildContext(currentView?: string): string {
     "--- Common Questions (FAQ) ---",
     manualSections.shared.faq,
   ].filter(Boolean).join("\n\n");
+}
+
+export function answerFromManual(question: string, currentView?: string): string | null {
+  const normalized = question.toLowerCase();
+  const pageText = currentView ? manualSections.pages[currentView] : undefined;
+  const combined = [pageText, manualSections.shared.howToRead, manualSections.shared.faq].filter(Boolean).join("\n\n");
+  const paragraphs = combined.split(/\n{2,}/).map((part) => part.replace(/\s+/g, " ").trim()).filter((part) => part.length > 40);
+  const stopWords = new Set(["what", "which", "where", "when", "about", "does", "this", "that", "with", "from", "have", "should", "please", "explain", "dashboard", "page", "the", "and", "for", "how", "can", "are", "is"]);
+  const terms = [...new Set(normalized.match(/[a-z][a-z-]{3,}/g) || [])].filter((term) => !stopWords.has(term));
+  if (!terms.length) return null;
+  const ranked = paragraphs.map((text) => ({
+    text,
+    score: terms.reduce((score, term) => score + (text.toLowerCase().includes(term) ? 1 : 0), 0),
+  })).filter((item) => item.score >= Math.min(2, terms.length)).sort((a, b) => b.score - a.score);
+  return ranked[0]?.text || null;
 }
 
 export function asksForDashboardFigure(question: string): boolean {
@@ -53,8 +70,10 @@ export async function routes(app: FastifyInstance) {
   // req.user for whoever's asking. Any signed-in resident/admin can use it --
   // no role check needed, since Munshi only ever answers from the public
   // user manual, never from live financial data.
-  app.post("/ask", { preHandler: app.auth }, async (req) => {
-    const body = AskBody.parse(req.body);
+  app.post("/ask", { preHandler: app.auth }, async (req, reply) => {
+    const parsed = AskBody.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_question", details: parsed.error.flatten() });
+    const body = parsed.data;
     const question = body.question.trim();
     const currentView = body.currentView;
 
@@ -64,17 +83,23 @@ export async function routes(app: FastifyInstance) {
       };
     }
 
+    const localAnswer = answerFromManual(question, currentView);
+    if (localAnswer) return { answer: localAnswer, source: "manual" };
+
     if (!GEMINI_API_KEY) {
-      app.log.warn("GEMINI_API_KEY not set -- assistant is unconfigured");
-      return { answer: "Munshi isn't fully set up yet -- ask your admin to configure the AI assistant." };
+      app.log.warn("GEMINI_API_KEY not set -- assistant is using the local manual fallback");
+      return { answer: "I couldn't find that in the current page guidance. Try a term from the page, or ask an admin for help." , source: "fallback" };
     }
 
     const context = buildContext(currentView);
     const prompt = buildPrompt(question, currentView, context);
 
     try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
       const r = await fetch(GEMINI_URL, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "content-type": "application/json",
           "x-goog-api-key": GEMINI_API_KEY,
@@ -89,10 +114,11 @@ export async function routes(app: FastifyInstance) {
         }),
       });
 
+      clearTimeout(timeout);
       if (!r.ok) {
         const errBody = await r.text().catch(() => "");
         app.log.error({ status: r.status, body: errBody }, "gemini request failed");
-        return { answer: "Sorry, I'm having trouble answering right now -- please try again in a moment." };
+        return { answer: localAnswer || "I couldn't reach the AI service. Please try again, or rephrase the question using a term from this page.", source: localAnswer ? "manual" : "fallback" };
       }
 
       const data: any = await r.json();
@@ -100,7 +126,7 @@ export async function routes(app: FastifyInstance) {
       return { answer: (text && text.trim()) || "Sorry, I couldn't come up with an answer for that." };
     } catch (err) {
       app.log.error(err, "gemini call threw");
-      return { answer: "Sorry, I'm having trouble reaching the assistant right now -- please try again in a moment." };
+      return { answer: localAnswer || "I couldn't reach the AI service before the timeout. Please try again, or use words from the current dashboard page.", source: localAnswer ? "manual" : "fallback" };
     }
   });
 }

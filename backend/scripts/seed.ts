@@ -43,7 +43,7 @@ const INCOMES = [
 ];
 
 async function ensureSuperadmin(c: Client, communityId: string) {
-  const superadmin = process.env.SUPERADMIN_EMAIL || "admin@example.com";
+  const superadmin = process.env.SUPERADMIN_EMAIL || "admin@cgboulevard.com";
   const superadminPassword = process.env.SUPERADMIN_PASSWORD;
   if (!superadminPassword || superadminPassword.length < 14 || superadminPassword === "ChangeMe!2026") {
     throw new Error("SUPERADMIN_PASSWORD must be set to a strong non-default value (min 14 chars)");

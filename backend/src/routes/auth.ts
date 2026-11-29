@@ -306,7 +306,7 @@ export async function routes(app: FastifyInstance) {
     // We keep the *resilience* intent (self-heal if a seed run missed a
     // row) but scope it strictly to the one bootstrap superadmin email --
     // never to "any user with a password."
-    const SUPERADMIN_EMAIL = (process.env.SUPERADMIN_EMAIL || "admin@example.com").toLowerCase();
+    const SUPERADMIN_EMAIL = (process.env.SUPERADMIN_EMAIL || "admin@cgboulevard.com").toLowerCase();
     if (lower === SUPERADMIN_EMAIL) {
       await pool.query(
         `INSERT INTO user_roles (user_id, role) VALUES ($1,'superadmin'),($1,'admin')

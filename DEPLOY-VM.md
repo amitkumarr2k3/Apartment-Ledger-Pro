@@ -257,7 +257,7 @@ Set these values for **HTTP-only VM bring-up / staging** (generate strong random
 ```bash
 DATABASE_URL=******db:5432/apartment_finance
 JWT_SECRET=<paste output of: openssl rand -base64 48>
-SUPERADMIN_EMAIL=admin@example.com
+SUPERADMIN_EMAIL=admin@cgboulevard.com
 SUPERADMIN_PASSWORD=<pick a strong password>
 EMAIL_PROVIDER=gmail
 SMTP_USER=<your-gmail-address>

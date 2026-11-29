@@ -5,7 +5,8 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { SmartTooltipContent, getTooltipTrigger } from "@/components/smart-tooltip";
 import { inr, categoryMonthly } from "@/lib/finance-mock";
-import { useMonthlyTotals, useIncomeTree, useWidgetVisibility } from "@/lib/hooks";
+import { useIncomeTree, useExpenseTree, useWidgetVisibility } from "@/lib/hooks";
+import { buildResidentMonthlyTotals, summarizeResidentFinancials } from "@/lib/resident-financials";
 import { Info, TrendingDown, TrendingUp, Award, AlertOctagon } from "lucide-react";
 
 export const Route = createFileRoute("/resident/cashflow")({
@@ -26,10 +27,11 @@ const TOTAL_SQFT = 701591;
 function Inner() {
   const { sliceMonthly, view, labels = [] } = usePeriod();
   const { isWidgetVisible } = useWidgetVisibility("resident.cashflow");
-  const { data: monthlyTotals = [] } = useMonthlyTotals();
   const { data: incomeTree = [] } = useIncomeTree();
+  const { data: expenseTree = [] } = useExpenseTree();
   const safeIncomeTree = incomeTree || [];
-  const period = sliceMonthly(monthlyTotals);
+  const residentMonthlyTotals = buildResidentMonthlyTotals(safeIncomeTree, expenseTree || []);
+  const period = sliceMonthly(residentMonthlyTotals);
 
   // ---- Same business rules as Overview -- kept in sync so every dashboard
   // agrees on what counts as real income, on purpose. ----
@@ -79,9 +81,8 @@ function Inner() {
   // "Previous Arrears Brought Forward" is uploaded every month, dated for
   // the FOLLOWING month (e.g. the entry dated 1-Aug is the closing/cumulative
   // outstanding as of the end of July) -- it already IS the running total,
-  // no addition needed, just a one-month shift. "Current Month Unpaid
-  // Maintenance" is restricted to Income Visibility's maintenance chart ONLY and
-  // must not be read here at all.
+  // no addition needed. Current Month Unpaid Maintenance is not used for
+  // resident totals or Defaulter Pending Receivables.
   const isPreviousArrearsBF = (s: string) => (s || "").trim().toLowerCase() === "previous arrears brought forward";
   const liabilityLineItemRawMonthly = (matchLineItem: (name: string) => boolean): number[] => {
     let result: number[] = [];
@@ -152,8 +153,9 @@ function Inner() {
   // ---- Clean, consistent totals (replaces the old raw mv_monthly_totals
   // "collection" figure, which used to silently include Tax/GST and
   // Maintenance Outstanding). ----
-  const totalIncomeClean = monthlyTrend.reduce((s, m) => s + m.total_income, 0);
-  const totalExpenseClean = monthlyTrend.reduce((s, m) => s + m.expense, 0);
+  const financials = summarizeResidentFinancials(period);
+  const totalIncomeClean = financials.income;
+  const totalExpenseClean = financials.expense;
   const totalExpectedClean = monthlyTrend.reduce((s, m) => s + m.expected_collection, 0);
   const totalActualClean = monthlyTrend.reduce((s, m) => s + m.actual_collection, 0);
 
@@ -259,14 +261,13 @@ function Inner() {
           This chart now shows what Cashflow Health should uniquely own: the
           full cash-flow picture using TOTAL income (maintenance + every
           other income source, not just maintenance) against Total Expense,
-          plus the cumulative Outstanding Dues trend -- none of which
-          duplicates Income Visibility's maintenance-collection detail.
+          without duplicating Income Visibility's maintenance-target detail.
           Per Sqft Rate moved to a compact stat card above (a rate that
           barely moves month to month doesn't need its own chart+axis). */}
       {isWidgetVisible("cashflow.monthlyTrendChart") && <Card>
         <CardHeader>
-          <CardTitle className="text-base">Monthly trend · total income, expense &amp; outstanding dues</CardTitle>
-          <CardDescription>Total income here includes ALL income sources, not maintenance alone -- see Income Visibility for the maintenance-specific breakdown</CardDescription>
+          <CardTitle className="text-base">Monthly trend · total income and expense</CardTitle>
+          <CardDescription>Shows the society's full monthly cash movement: all reportable income sources compared with all expenses. Defaulter balances are covered separately in Collection Progress and Income Visibility.</CardDescription>
         </CardHeader>
         <CardContent>
           {view === "chart" ? (
@@ -279,7 +280,6 @@ function Inner() {
                 <Legend />
                 <Line type="monotone" dataKey="total_income" stroke="var(--color-chart-2)" strokeWidth={2} name="Total Income" />
                 <Line type="monotone" dataKey="expense" stroke="var(--color-chart-1)" strokeWidth={2} name="Total Expense" />
-                <Line type="monotone" dataKey="cumulative_outstanding" stroke="var(--color-chart-3)" strokeWidth={2} name="Outstanding Dues (cumulative)" />
               </LineChart>
             </ResponsiveContainer>
           ) : (
@@ -290,7 +290,6 @@ function Inner() {
                     <th className="text-left p-2">Month</th>
                     <th className="text-right p-2">Total Income</th>
                     <th className="text-right p-2">Total Expense</th>
-                    <th className="text-right p-2">Outstanding Dues (cumulative)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -299,7 +298,6 @@ function Inner() {
                       <td className="p-2">{m.month}</td>
                       <td className="p-2 text-right font-mono">{inr(m.total_income)}</td>
                       <td className="p-2 text-right font-mono">{inr(m.expense)}</td>
-                      <td className="p-2 text-right font-mono">{inr(m.cumulative_outstanding)}</td>
                     </tr>
                   ))}
                 </tbody>

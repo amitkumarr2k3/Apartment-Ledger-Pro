@@ -12,7 +12,7 @@ const CONFIG_FILE = path.join(ETL_DIR, "config", "mapping.yaml");
 interface ETLFileUpload {
   filename: string;
   buffer: Buffer;
-  kind: "expense" | "receipt" | "vendor";
+  kind: "expense" | "receipt" | "collection" | "vendor";
 }
 
 interface ETLProcessResult {

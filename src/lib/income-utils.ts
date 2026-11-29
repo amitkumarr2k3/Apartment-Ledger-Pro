@@ -40,8 +40,11 @@ export const isRateReferenceCategory = (name: string) =>
 export const isTaxCategory = (name: string) =>
   /tax|gst|cgst|sgst/i.test(name || "");
 
+export const isHiddenAccountingAdjustment = (name: string) =>
+  /accounting adjustments?/i.test(name || "");
+
 export const isReportableIncomeCategory = (name: string) =>
-  !isLiabilityCategory(name) && !isRateReferenceCategory(name) && !isTaxCategory(name);
+  !isLiabilityCategory(name) && !isRateReferenceCategory(name) && !isTaxCategory(name) && !isHiddenAccountingAdjustment(name);
 
 export const filterReportableIncomeCategories = <T extends { name: string }>(items: T[]) =>
   items.filter((item) => isReportableIncomeCategory(item.name));

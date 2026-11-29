@@ -49,14 +49,25 @@ type ChatLink = { to: string; label: string };
 type ChatMessage = { role: "bot" | "user"; text: string; link?: ChatLink };
 
 const CHAT_STORAGE_PREFIX = "boulevardpulse-help-chat";
+const CHAT_MESSAGE_LIMIT = 100;
+
+export function restoreChatMessages(raw: string | null): ChatMessage[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const valid = parsed.filter((message) => message && (message.role === "bot" || message.role === "user") && typeof message.text === "string");
+    return valid.length ? valid.slice(-CHAT_MESSAGE_LIMIT) : null;
+  } catch {
+    return null;
+  }
+}
 
 function loadStoredMessages(persona: "resident" | "admin"): ChatMessage[] | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.sessionStorage.getItem(`${CHAT_STORAGE_PREFIX}-${persona}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+    const raw = window.localStorage.getItem(`${CHAT_STORAGE_PREFIX}-${persona}`);
+    return restoreChatMessages(raw);
   } catch {
     return null;
   }
@@ -65,7 +76,7 @@ function loadStoredMessages(persona: "resident" | "admin"): ChatMessage[] | null
 function saveStoredMessages(persona: "resident" | "admin", messages: ChatMessage[]) {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.setItem(`${CHAT_STORAGE_PREFIX}-${persona}`, JSON.stringify(messages));
+    window.localStorage.setItem(`${CHAT_STORAGE_PREFIX}-${persona}`, JSON.stringify(messages.slice(-CHAT_MESSAGE_LIMIT)));
   } catch {
     // sessionStorage unavailable, e.g. private browsing -- chat still works, just won't persist
   }
@@ -74,6 +85,7 @@ function saveStoredMessages(persona: "resident" | "admin", messages: ChatMessage
 function clearStoredMessages(persona: "resident" | "admin") {
   if (typeof window === "undefined") return;
   try {
+    window.localStorage.removeItem(`${CHAT_STORAGE_PREFIX}-${persona}`);
     window.sessionStorage.removeItem(`${CHAT_STORAGE_PREFIX}-${persona}`);
   } catch {
     // ignore
@@ -93,7 +105,7 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
   const [minimized, setMinimized] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     try {
-      return window.sessionStorage.getItem(`${CHAT_STORAGE_PREFIX}-minimized-${persona}`) === "1";
+      return window.localStorage.getItem(`${CHAT_STORAGE_PREFIX}-minimized-${persona}`) === "1";
     } catch {
       return false;
     }
@@ -111,7 +123,7 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
   useEffect(() => {
     if (typeof window === "undefined") return;
     try {
-      window.sessionStorage.setItem(`${CHAT_STORAGE_PREFIX}-minimized-${persona}`, minimized ? "1" : "0");
+      window.localStorage.setItem(`${CHAT_STORAGE_PREFIX}-minimized-${persona}`, minimized ? "1" : "0");
     } catch {
       // ignore
     }
@@ -119,25 +131,38 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
 
   async function handleSend() {
     const text = input.trim();
-    if (!text) return;
+    if (!text || typing) return;
     setInput("");
     setMessages((prev) => [...prev, { role: "user", text }]);
     setTyping(true);
     try {
-      const r = await fetch("/api/assistant/ask", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        credentials: "include", // sends the httpOnly session cookie, same as every other API call
-        body: JSON.stringify({ question: text, currentView }),
-      });
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 30_000);
+      let r: Response;
+      try {
+        r = await fetch("/api/assistant/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: controller.signal,
+          body: JSON.stringify({ question: text, currentView }),
+        });
+      } finally {
+        window.clearTimeout(timeout);
+      }
       const data = await r.json().catch(() => null as any);
+      if (!r.ok) throw new Error(data?.error || `Assistant request failed (${r.status})`);
       const answerText = (data && typeof data.answer === "string" && data.answer.trim())
         || "Sorry, I couldn't come up with an answer for that -- please try again.";
       setMessages((prev) => [...prev, { role: "bot", text: answerText, link: data?.link }]);
-    } catch {
+    } catch (error) {
+      const timedOut = error instanceof DOMException && error.name === "AbortError";
       setMessages((prev) => [...prev, {
         role: "bot",
-        text: "Sorry, I'm having trouble reaching the assistant right now -- please try again in a moment.",
+        text: timedOut
+          ? "The connection took too long on this device. Your question is still saved—tap Send again to retry, or ask a shorter question."
+          : "Munshi could not reach the service on this connection. Your question is saved; check your network and retry.",
       }]);
     } finally {
       setTyping(false);
@@ -145,12 +170,17 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
   }
 
   function handleClose() {
-    clearStoredMessages(persona);
     onClose();
   }
 
+  function handleClearChat() {
+    clearStoredMessages(persona);
+    window.localStorage.removeItem(`${CHAT_STORAGE_PREFIX}-minimized-${persona}`);
+    setMessages([{ role: "bot", text: "Chat cleared. Ask Munshi anything about the dashboard." }]);
+  }
+
   return (
-    <div className={`flex flex-col bg-card border border-border rounded-2xl shadow-2xl overflow-hidden transition-all duration-200 ${minimized ? "h-auto w-[280px]" : "h-[460px] w-[320px] sm:w-[380px]"}`}>
+    <div className={`flex max-w-[calc(100vw-1.5rem)] flex-col bg-card border border-border rounded-2xl shadow-2xl overflow-hidden transition-all duration-200 ${minimized ? "h-auto w-[min(280px,calc(100vw-1.5rem))]" : "h-[min(460px,calc(100dvh-6rem))] w-[min(380px,calc(100vw-1.5rem))]"}`}>
       <div
         className="p-4 bg-gradient-to-br from-indigo-500 to-blue-600 text-white flex items-center justify-between shrink-0 cursor-pointer"
         onClick={() => minimized && setMinimized(false)}
@@ -173,6 +203,13 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
           </div>
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            className="rounded-md px-2 py-1 text-[11px] text-white/80 hover:bg-white/10 hover:text-white"
+            onClick={(e) => { e.stopPropagation(); handleClearChat(); }}
+            aria-label="Clear cached chat"
+            title="Clear cached chat"
+          >Clear</button>
           <Button
             variant="ghost"
             size="icon"
@@ -233,12 +270,14 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
             <div className="flex items-center gap-2">
               <input
                 className="flex-1 bg-background border border-border rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/50 transition-all"
-                placeholder="Ask about this dashboard..."
+                placeholder={typing ? "Munshi is checking the page guide…" : "Ask about this dashboard..."}
+                disabled={typing}
+                maxLength={1000}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && handleSend()}
               />
-              <Button size="icon" className="rounded-xl bg-indigo-600 hover:bg-indigo-700 shrink-0" onClick={handleSend} aria-label="Send">
+              <Button size="icon" className="rounded-xl bg-indigo-600 hover:bg-indigo-700 shrink-0" onClick={handleSend} aria-label="Send" disabled={typing || !input.trim()}>
                 <Send className="h-4 w-4" />
               </Button>
             </div>
@@ -277,6 +316,7 @@ function parseMonthLabel(label: string): Date | null {
 const NOW = new Date();
 const PREV_MONTH = new Date(NOW.getFullYear(), NOW.getMonth() - 1, 1);
 const PREV_LABEL = fmtMonthLabel(PREV_MONTH);
+const REPORTING_START = new Date(2025, 9, 1); // Oct 2025: first month with complete transaction records
 // Indian FY runs Apr → Mar
 function fiscalStartYearFor(d: Date): number {
   return d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1;
@@ -290,8 +330,9 @@ const PREV_FY_LABEL = `FY ${PREV_FY_START_YEAR}-${String(PREV_FY_START_YEAR + 1)
 
 type PeriodMeta = { label: string; count: number };
 // Simplified per feedback -- was 6 options (month-only, 3/6/12-month
-// rolling windows, current FY, prior FY); now just the 3 that are actually
-// wanted: last 12 months, and the two named fiscal years.
+// rolling windows, current FY, prior FY). Hidden legacy periods remain in the
+// configuration for URL compatibility, while the UI only exposes All available
+// months and the dynamically named current financial year.
 const periodConfig: Record<PeriodValue, PeriodMeta> = {
   "all-months": { label: "All available months", count: Number.MAX_SAFE_INTEGER },
   "range-12m": { label: "Last 12 months", count: 12 },
@@ -326,8 +367,13 @@ function anchorIndex(labels: string[]): number {
   return best >= 0 ? best : labels.length - 1;
 }
 
-function selectIndices(period: PeriodValue, labels: string[]): number[] {
-  if (period === "all-months") return labels.map((_, index) => index);
+export function selectCompletedPeriodIndices(period: PeriodValue, labels: string[], referenceMonth = PREV_MONTH): number[] {
+  const completed = labels
+    .map((label, index) => ({ label, index, date: parseMonthLabel(label) }))
+    .filter((item) => item.date && item.date <= referenceMonth);
+  if (period === "all-months") {
+    return completed.filter((item) => item.date && item.date >= REPORTING_START).map((item) => item.index);
+  }
   const anchor = anchorIndex(labels);
   if (anchor < 0) return [];
 
@@ -340,7 +386,7 @@ function selectIndices(period: PeriodValue, labels: string[]): number[] {
     const fyEnd = new Date(fyStartYear + 1, 2, 31);
     return labels
       .map((l, i) => ({ i, d: parseMonthLabel(l) }))
-      .filter(({ d }) => d && d >= fyStart && d <= fyEnd && d <= PREV_MONTH)
+      .filter(({ d }) => d && d >= fyStart && d >= REPORTING_START && d <= fyEnd && d <= PREV_MONTH)
       .map(({ i }) => i);
   }
   if (period === "fy-prev") {
@@ -349,7 +395,7 @@ function selectIndices(period: PeriodValue, labels: string[]): number[] {
     const fyEnd = new Date(fyStartYear + 1, 2, 31);
     return labels
       .map((l, i) => ({ i, d: parseMonthLabel(l) }))
-      .filter(({ d }) => d && d >= fyStart && d <= fyEnd)
+      .filter(({ d }) => d && d >= fyStart && d >= REPORTING_START && d <= fyEnd && d <= PREV_MONTH)
       .map(({ i }) => i);
   }
   if (period === "month-prev") {
@@ -357,7 +403,12 @@ function selectIndices(period: PeriodValue, labels: string[]): number[] {
   }
   const count = periodConfig[period].count;
   const start = Math.max(0, anchor - count + 1);
-  return labels.slice(start, anchor + 1).map((_, i) => start + i);
+  return labels.slice(start, anchor + 1)
+    .map((_, i) => start + i)
+    .filter((index) => {
+      const date = parseMonthLabel(labels[index]);
+      return date ? date >= REPORTING_START && date <= PREV_MONTH : false;
+    });
 }
 
 type PeriodCtx = {
@@ -615,7 +666,8 @@ export function PortalShell({
   // (current fiscal year, dynamically computed from today's date via
   // fiscalStartYearFor) -- applies to every persona/role since this is the
   // single shared PortalShell used by both admin and resident routes.
-  const period = (search.period as PeriodValue) in periodConfig ? (search.period as PeriodValue) : "fy";
+  const requestedPeriod = (search.period as PeriodValue) in periodConfig ? (search.period as PeriodValue) : "fy";
+  const period: PeriodValue = requestedPeriod === "all-months" || requestedPeriod === "fy" ? requestedPeriod : "fy";
   const view: "chart" | "number" = search.view === "number" ? "number" : "chart";
   const setPeriod = (v: PeriodValue) => navigate({ to: pathname, search: (((prev: any) => ({ ...prev, period: v })) as any), replace: false });
   const setView = (v: "chart" | "number") => navigate({ to: pathname, search: (((prev: any) => ({ ...prev, view: v })) as any), replace: true });
@@ -654,7 +706,7 @@ export function PortalShell({
 
   const periodCtx = useMemo<PeriodCtx>(() => {
     const { count, label } = periodConfig[period];
-    const labelsInPeriod = selectIndices(period, months12).map((i) => months12[i]);
+    const labelsInPeriod = selectCompletedPeriodIndices(period, months12).map((i) => months12[i]);
     return {
       value: period,
       count,
@@ -663,12 +715,12 @@ export function PortalShell({
       activeLabels: labelsInPeriod,
       sliceMonthly: <T,>(arr: T[]): T[] => {
         const derivedLabels = arr.map((x, i) => labelForItem(x, i, months12));
-        const idxs = selectIndices(period, derivedLabels);
+        const idxs = selectCompletedPeriodIndices(period, derivedLabels);
         return idxs.map((i) => arr[i]);
       },
       priorSliceMonthly: <T,>(arr: T[]): T[] => {
         const derivedLabels = arr.map((x, i) => labelForItem(x, i, months12));
-        const idxs = selectIndices(period, derivedLabels);
+        const idxs = selectCompletedPeriodIndices(period, derivedLabels);
         if (idxs.length === 0) return [];
         const first = idxs[0];
         const start = Math.max(0, first - idxs.length);
@@ -797,7 +849,7 @@ export function PortalShell({
                 <div className="hidden sm:flex items-center gap-2 rounded-xl border border-border bg-card px-2 py-1.5 shadow-sm">
                   <UserCircle2 className="h-6 w-6 text-muted-foreground" />
                   <div className="min-w-0">
-                    <div className="text-xs font-medium leading-tight truncate max-w-[180px]">{session.name}</div>
+                    <div className="text-xs font-medium leading-tight truncate max-w-[180px]" title={session.name}>{session.name}</div>
                     <div className="text-[10px] text-muted-foreground leading-tight truncate max-w-[180px]">
                       {session.flatCode ? `Flat ${session.flatCode} · ` : ""}
                       {session.role}
@@ -831,7 +883,7 @@ export function PortalShell({
                 <Select value={period} onValueChange={(v) => setPeriod(v as PeriodValue)}>
                   <SelectTrigger className="w-[130px] sm:w-[180px] border-none bg-background shadow-none focus:ring-1 focus:ring-primary/40"><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    {(Object.keys(periodConfig) as PeriodValue[]).map((k) => (
+                    {(["all-months", "fy"] as PeriodValue[]).map((k) => (
                       <SelectItem key={k} value={k}>{periodConfig[k].label}</SelectItem>
                     ))}
                   </SelectContent>
@@ -853,7 +905,7 @@ export function PortalShell({
             {session && (
               <div className="flex items-center justify-between rounded-lg border border-border bg-card px-3 py-2">
                 <div className="min-w-0">
-                  <div className="text-xs font-medium truncate">{session.name}</div>
+                  <div className="text-xs font-medium truncate max-w-[min(60vw,240px)]" title={session.name}>{session.name}</div>
                   <div className="text-[10px] text-muted-foreground truncate">
                     {session.flatCode ? `Flat ${session.flatCode} · ` : ""}
                     {session.role}
@@ -960,10 +1012,9 @@ export function PortalShell({
 
     {/* Floating help launcher -- fixed to the viewport, always visible on every
         page regardless of scroll position. Clicking it opens a CONTROLLED menu
-        (menuOpen) that closes immediately on selection. chatOpen/minimized/
-        history persist via sessionStorage across navigation, and are cleared
-        only when the user explicitly closes the chat (X). */}
-    <div className="fixed bottom-5 right-5 sm:bottom-6 sm:right-6 z-50 flex flex-col items-end gap-3">
+        (menuOpen) that closes immediately on selection. Chat history persists
+        locally until the user explicitly uses Clear. */}
+    <div className="fixed bottom-3 right-3 sm:bottom-6 sm:right-6 z-50 flex max-w-[calc(100vw-1.5rem)] flex-col items-end gap-3">
       {chatOpen && (
         <HelpChat persona={isAdmin ? "admin" : "resident"} currentView={currentViewLabel} onClose={() => setChatOpen(false)} />
       )}

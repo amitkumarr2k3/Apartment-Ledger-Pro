@@ -25,7 +25,9 @@ export async function routes(app: FastifyInstance) {
     if (q.to) push("at <= $$::timestamptz", q.to);
     const offset = (q.page - 1) * q.pageSize;
     const { rows } = await pool.query(
-      `SELECT id, actor_email, entity, entity_id, action, before, after, at, ip
+      `SELECT id, actor_email, entity, entity_id, action, before, after,
+              to_char(at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI:SS') || ' IST' AS at_ist,
+              at, ip
        FROM audit_log WHERE ${conds.join(" AND ")}
        ORDER BY at DESC LIMIT ${q.pageSize} OFFSET ${offset}`, params,
     );

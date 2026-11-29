@@ -15,10 +15,11 @@ import {
 import { SmartTooltipContent, getTooltipTrigger } from "@/components/smart-tooltip";
 import { ProcurementInfo } from "@/components/procurement-info";
 import {
-  inr, pct, categoryMonthly, total, vendorMonthly, sumMonthly,
+  inr, pct, categoryMonthly, total, vendorMonthly, sumMonthly, months12,
 } from "@/lib/finance-mock";
-import { useMonthlyTotals, useExpenseTree, useIncomeTree, useWidgetVisibility, useAuditedReports, uploadAuditedReport, deleteAuditedReport, fetchAuditedReportFileUrl } from "@/lib/hooks";
+import { useExpenseTree, useIncomeTree, useWidgetVisibility, useAuditedReports, uploadAuditedReport, deleteAuditedReport, fetchAuditedReportFileUrl } from "@/lib/hooks";
 import { getSession } from "@/lib/session";
+import { buildResidentMonthlyTotals, summarizeResidentFinancials, getContingencyFund, getMaintenanceMonthly, getCollectionProgress, getDefaulterPendingReceivables, getExpectedMaintenanceTotal, previousCompletedMonthLabel } from "@/lib/resident-financials";
 import { Wallet, ArrowRight, TrendingUp, TrendingDown, Home, Banknote, ShieldCheck, CheckCircle2, AlertTriangle, ShoppingCart, PiggyBank, Vault, HandCoins, CreditCard, Target, FileCheck2, Eye, UploadCloud, ExternalLink, Landmark, Trash2, ChevronDown, ChevronUp } from "lucide-react";
 import { toast } from "sonner";
 
@@ -36,22 +37,26 @@ function Page() {
 }
 
 function Inner() {
-  const { sliceMonthly, view, labels = [] } = usePeriod();
+  const { view, sliceMonthly, value: periodValue } = usePeriod();
+  const completedLabel = previousCompletedMonthLabel();
+  const completedIndex = months12.indexOf(completedLabel);
+  const overviewSlice = <T,>(arr: T[]): T[] => completedIndex >= 0 ? arr.slice(0, completedIndex + 1) : [];
+  const labels = completedIndex >= 0 ? months12.slice(0, completedIndex + 1) : [];
   // FIX (2026-08-15): real widget-level visibility, replacing the old
   // Dashboard Controls page that had no effect on what residents actually
   // see. Each real card below now checks its real widget id.
   const { isWidgetVisible } = useWidgetVisibility("resident.overview");
-  const { data: monthlyTotals = [] } = useMonthlyTotals();
   const { data: expenseTree = [] } = useExpenseTree();
   const { data: incomeTree = [] } = useIncomeTree();
   
   const safeIncomeTree = incomeTree || [];
   const safeExpenseTree = expenseTree || [];
-  const safeMonthlyTotals = monthlyTotals || [];
+  const safeMonthlyTotals = buildResidentMonthlyTotals(safeIncomeTree, safeExpenseTree);
 
-  const period = sliceMonthly(safeMonthlyTotals);
+  const period = overviewSlice(safeMonthlyTotals);
   
-  const totalExpense = period.reduce((s, m) => s + (m.expense || 0), 0);
+  const periodFinancials = summarizeResidentFinancials(period);
+  const totalExpense = periodFinancials.expense;
 
   // Helper to check for tax/gst keywords
   const isTax = (s: string) => /tax|gst|cgst|sgst/i.test(s || "");
@@ -82,12 +87,12 @@ function Inner() {
   // below, commented out, so it's trivial to switch back if ever needed.
   // ============================================================
   const expectedCollectionCategory = safeIncomeTree.find((c) => isExpectedCollectionReference(c.name));
-  const expectedCollectionMonthly = expectedCollectionCategory ? sliceMonthly(categoryMonthly(expectedCollectionCategory)) : [];
-  const expectedCollection = total(expectedCollectionMonthly);
+  const expectedCollectionMonthly = expectedCollectionCategory ? overviewSlice(categoryMonthly(expectedCollectionCategory)) : [];
+  const expectedCollection = getExpectedMaintenanceTotal(safeIncomeTree);
 
   // ---- OLD calculation (rate x fixed area) -- kept for easy rollback ----
   // const rateCategory = safeIncomeTree.find((c) => isMaintenanceRateReference(c.name));
-  // const rateMonthly = rateCategory ? sliceMonthly(categoryMonthly(rateCategory)) : [];
+  // const rateMonthly = rateCategory ? overviewSlice(categoryMonthly(rateCategory)) : [];
   // // each stored value is (rate * 100); divide back, then multiply by fixed area, summed per selected period
   // const expectedCollection = rateMonthly.reduce((sum, storedVal) => sum + (storedVal / 100) * TOTAL_SQFT, 0);
 
@@ -98,31 +103,7 @@ function Inner() {
    * via CSV upload (head=reference, category="Contingency Rate Reference") --
    * no code change needed to update the portion for a new month.
    */
-  const contingencyCategory = safeIncomeTree.find((c) => isContingencyRateReference(c.name));
-  const contingencyFullMonthly = contingencyCategory ? categoryMonthly(contingencyCategory) : [];
-  const maintenanceRateCategory = safeIncomeTree.find((c) => isMaintenanceRateReference(c.name));
-  const maintenanceRateFullMonthly = maintenanceRateCategory ? categoryMonthly(maintenanceRateCategory) : [];
-  const collectedMaintenanceFullMonthly = safeIncomeTree.reduce<number[]>((result, c) => {
-    (c.vendors || []).forEach((v) => {
-      (v.items || []).forEach((item) => {
-        if (isMaintenanceChargeExact(c.name) || isMaintenanceChargeExact(v.name) || isMaintenanceChargeExact(item.name)) {
-          (item.monthly || []).forEach((value, index) => {
-            result[index] = (result[index] || 0) + (value || 0);
-          });
-        }
-      });
-    });
-    return result;
-  }, []);
-  // Allocate only the contingency portion of maintenance that was actually
-  // received. A rate-reference target is not cash, so multiplying every
-  // month's ₹/sqft target by the whole society area would overstate reserves
-  // when residents have outstanding dues.
-  const contingencyCash = contingencyFullMonthly.reduce((sum, contingencyStored, index) => {
-    const maintenanceStored = maintenanceRateFullMonthly[index] || 0;
-    if (maintenanceStored <= 0 || contingencyStored <= 0) return sum;
-    return sum + (collectedMaintenanceFullMonthly[index] || 0) * (contingencyStored / maintenanceStored);
-  }, 0);
+  const contingencyCash = getContingencyFund(safeIncomeTree);
 
   /**
    * COLLECTED MAINTENANCE
@@ -132,37 +113,9 @@ function Inner() {
    * line (Association Fund, Late Payment Fine, CGST/SGST, etc.) and
    * therefore over-counted this card.
    */
-  const collectedMaintenance = safeIncomeTree.reduce((acc, c) => {
-    const catHit = isMaintenanceChargeExact(c.name);
-    const catSum = (c.vendors || []).reduce((vAcc, v) => {
-      const vHit = isMaintenanceChargeExact(v.name);
-      const venSum = (v.items || []).reduce((iAcc, i) => {
-        if (catHit || vHit || isMaintenanceChargeExact(i.name)) {
-          return iAcc + total(sliceMonthly(i.monthly || []));
-        }
-        return iAcc;
-      }, 0);
-      return vAcc + venSum;
-    }, 0);
-    return acc + catSum;
-  }, 0);
-  const selectedCurrentMonthUnpaid = safeIncomeTree.reduce((sum, category) => {
-    (category.vendors || []).forEach((vendor) => {
-      (vendor.items || []).forEach((item) => {
-        if ((item.name || "").trim().toLowerCase() === "current month unpaid maintenance") {
-          sum += total(sliceMonthly(item.monthly || []));
-        }
-      });
-    });
-    return sum;
-  }, 0);
-  // Maintenance Collection can include old arrears paid during the period.
-  // For a meaningful target comparison, current-period dues collected are
-  // derived from the current billing target less the current-month unpaid
-  // amount. Actual bank receipts remain unchanged in Total Received Income.
-  const currentPeriodDuesCollected = Math.max(0, expectedCollection - selectedCurrentMonthUnpaid);
-  const collectionTargetDifference = currentPeriodDuesCollected - expectedCollection;
-  const additionalMaintenanceReceipts = Math.max(0, collectedMaintenance - currentPeriodDuesCollected);
+  const collectedMaintenanceForProgress = total(getMaintenanceMonthly(safeIncomeTree));
+  const collectionProgress = getCollectionProgress(expectedCollection, collectedMaintenanceForProgress);
+  const collectedMaintenance = total(getMaintenanceMonthly(safeIncomeTree));
   
   /**
    * OTHER INCOME (COMMUNITY INCOME)
@@ -175,7 +128,7 @@ function Inner() {
       if (isTax(v.name)) return vAcc;
       const venSum = (v.items || []).reduce((iAcc, i) => {
         if (isTax(i.name)) return iAcc;
-        return iAcc + total(sliceMonthly(i.monthly || []));
+        return iAcc + total(overviewSlice(i.monthly || []));
       }, 0);
       return vAcc + venSum;
     }, 0);
@@ -212,9 +165,10 @@ function Inner() {
   const top5VendorTotal = top5Vendors.reduce((s, v) => s + v.total, 0);
 
   
-  const periodLabel = period.length > 1
-    ? `${period[0].month} to ${period[period.length - 1].month}`
-    : (period[0]?.month ?? "selected period");
+  const activePeriodMonths = period.filter((month) => month.collection !== 0 || month.expense !== 0);
+  const periodLabel = activePeriodMonths.length > 1
+    ? `${activePeriodMonths[0].month} to ${activePeriodMonths[activePeriodMonths.length - 1].month}`
+    : (activePeriodMonths[0]?.month ?? "all available months");
 
   const topCardsClass = "h-full min-h-[380px]";
   const chartHeight = 240;
@@ -250,35 +204,8 @@ function Inner() {
    * Sum of all "Maintenance Outstanding"-style categories for the selected
    * period. Feeds Recovery Rate below so the two figures can never disagree.
    */
-  // "Previous Arrears Brought Forward" is uploaded every month, dated for
-  // the FOLLOWING month (e.g. the entry dated 1-Aug is the closing/cumulative
-  // outstanding as of the end of July) -- it already IS the running total,
-  // no addition needed. "Current Month Unpaid Maintenance" is restricted to
-  // Income Visibility's maintenance chart ONLY and must not be read here at all.
-  const isPreviousArrearsBF = (s: string) => (s || "").trim().toLowerCase() === "previous arrears brought forward";
-  const liabilityLineItemRawMonthly = (matchLineItem: (name: string) => boolean): number[] => {
-    let result: number[] = [];
-    safeIncomeTree.filter((c) => isLiability(c.name)).forEach((c) => {
-      (c.vendors || []).forEach((v) => {
-        (v.items || []).forEach((i) => {
-          if (matchLineItem(i.name)) {
-            const monthly = i.monthly || [];
-            result = result.length === 0 ? [...monthly] : result.map((val, idx) => val + (monthly[idx] ?? 0));
-          }
-        });
-      });
-    });
-    return result;
-  };
-  const bfRawMonthly = liabilityLineItemRawMonthly(isPreviousArrearsBF);
-  // "Current Month Unpaid Maintenance" -- used ONLY for the Total Expected
-  // Income card below, displayed there as "Outstanding Receivables" (sum
-  // across the selected period, alongside Total Received Income and
-  // Opening Balance). This is a distinct, additive use from the income
-  // Visibility chart and does not change that chart's behavior at all.
-  const isCurrentMonthUnpaidMaintenance = (s: string) => (s || "").trim().toLowerCase() === "current month unpaid maintenance";
-  const currentMonthUnpaidRawMonthly = liabilityLineItemRawMonthly(isCurrentMonthUnpaidMaintenance);
-
+  // Defaulter Pending Receivables is derived below from Expected Collection
+  // minus Maintenance Charge. No Current Month Unpaid Maintenance rows are used.
   /**
    * OUTSTANDING DUES CARD -- CUMULATIVE (ALL-TIME).
    * The latest available "Previous Arrears Brought Forward" entry, taken at
@@ -288,13 +215,7 @@ function Inner() {
    * selector, same "all-time" treatment as Bank Balance / Contingency Cash /
    * Corpus.
    */
-  let cumulativeOutstandingDue = 0;
-  for (let idx = bfRawMonthly.length - 1; idx >= 0; idx--) {
-    if (bfRawMonthly[idx]) {
-      cumulativeOutstandingDue = bfRawMonthly[idx];
-      break;
-    }
-  }
+  const cumulativeOutstandingDue = getDefaulterPendingReceivables(expectedCollection, collectedMaintenanceForProgress);
 
   /**
    * CORPUS WITH INTEREST (ACCUMULATED)
@@ -312,7 +233,7 @@ function Inner() {
   for (let idx = corpusFundFullMonthly.length - 1; idx >= 0; idx--) {
     if (corpusFundFullMonthly[idx]) {
       corpusFundValue = corpusFundFullMonthly[idx];
-      corpusSnapshotLabel = safeMonthlyTotals[idx]?.month ?? corpusSnapshotLabel;
+      corpusSnapshotLabel = months12[idx] ?? corpusSnapshotLabel;
       break;
     }
   }
@@ -322,9 +243,7 @@ function Inner() {
   // this represents the actual liquid cash on hand today, not a period flow.
   // Reference-only rows (rate cards) and "Maintenance Outstanding" (money
   // never actually collected/deposited) are excluded from the collection side.
-  const allTimeCollection = safeIncomeTree
-    .filter((c) => !isAnyRateReference(c.name) && !isLiability(c.name) && !isTax(c.name))
-    .reduce((sum, c) => sum + total(categoryMonthly(c)), 0);
+  const allTimeCollection = safeMonthlyTotals.reduce((sum, month) => sum + month.collection, 0);
   const allTimeExpense = safeExpenseTree.reduce((sum, c) => sum + total(categoryMonthly(c)), 0);
   // TRUE OPENING BALANCE -- supplied via CSV (head=reference, category=
   // "Opening Balance Reference") instead of assuming the account started at
@@ -337,13 +256,14 @@ function Inner() {
   for (let idx = 0; idx < openingBalanceFullMonthly.length; idx++) {
     if (openingBalanceFullMonthly[idx]) {
       trueOpeningAnchor = openingBalanceFullMonthly[idx];
-      openingBalanceLabel = safeMonthlyTotals[idx]?.month ?? openingBalanceLabel;
+      openingBalanceLabel = months12[idx] ?? openingBalanceLabel;
       break;
     }
   }
   const bankBalance = trueOpeningAnchor + allTimeCollection - allTimeExpense;
-  const allTimeStartLabel = safeMonthlyTotals[0]?.month ?? openingBalanceLabel;
-  const allTimeEndLabel = safeMonthlyTotals[safeMonthlyTotals.length - 1]?.month ?? "latest month";
+  const activeMonthlyTotals = safeMonthlyTotals.filter((row) => row.collection !== 0 || row.expense !== 0);
+  const allTimeStartLabel = activeMonthlyTotals[0]?.month ?? openingBalanceLabel;
+  const allTimeEndLabel = activeMonthlyTotals[activeMonthlyTotals.length - 1]?.month ?? "latest month";
   const allTimePeriodLabel = allTimeStartLabel === allTimeEndLabel ? allTimeStartLabel : `${allTimeStartLabel} to ${allTimeEndLabel}`;
   const totalAcrossBankAccounts = bankBalance + corpusFundValue;
   /**
@@ -372,7 +292,7 @@ function Inner() {
   const unrestrictedShareOfBank = 100 - contingencyShareOfBank;
   
   // Final Financial Metrics
-  const totalIncome = collectedMaintenance + communityIncome;
+  const totalIncome = periodFinancials.income;
   // TOTAL EXPECTED INCOME = Total Received Income (this period) + Outstanding
   // Receivables (billed but not yet collected, summed for THIS SAME
   // selected period -- respects the dashboard's period filter, same as
@@ -381,13 +301,12 @@ function Inner() {
   // available, deliberately shown as its own card BEFORE Total Received
   // Income so the "expected" and "actually received" figures are never
   // confused.
-  const outstandingReceivablesForPeriod = total(sliceMonthly(currentMonthUnpaidRawMonthly));
   // Uses periodOpeningBalance (not the raw all-time trueOpeningAnchor) so
   // this stays internally consistent with the Opening Balance figure shown
   // right next to it -- both always describe the SAME "balance at the
   // start of whichever period is selected", not the society's original
   // founding balance from inception.
-  const totalExpectedIncome = totalIncome + outstandingReceivablesForPeriod + periodOpeningBalance;
+  const totalExpectedIncome = totalIncome + cumulativeOutstandingDue + trueOpeningAnchor;
   const netSurplus = totalIncome - totalExpense;
 
   // MAINTENANCE RATE TREND (moved here from Cashflow Health, replacing the
@@ -396,7 +315,7 @@ function Inner() {
   // on this page. Sliced to the selected period so it moves with whichever
   // range the resident has chosen, same as Cashflow Health's original.
   const rateCategoryForDisplay = safeIncomeTree.find((c) => isMaintenanceRateReference(c.name));
-  const rateMonthlyForDisplay = rateCategoryForDisplay ? sliceMonthly(categoryMonthly(rateCategoryForDisplay)) : [];
+  const rateMonthlyForDisplay = rateCategoryForDisplay ? overviewSlice(categoryMonthly(rateCategoryForDisplay)) : [];
 
   // ONE plain-English sentence a resident can read in 5 seconds instead of
   // scanning every card below to work out whether things are fine.
@@ -415,9 +334,9 @@ function Inner() {
       <strong className="text-rose-700">{inr(totalExpense)}</strong> -- resulting in a {netLabel} of{" "}
       <strong className={netTone}>{inr(Math.abs(netSurplus))}</strong>.{" "}
       {cumulativeOutstandingDue > 0 ? (
-        <>Outstanding Receivables stand at <strong className="text-amber-700">{inr(cumulativeOutstandingDue)}</strong> (all-time).</>
+        <>Defaulter Pending Receivables stand at <strong className="text-amber-700">{inr(cumulativeOutstandingDue)}</strong> (all-time).</>
       ) : (
-        <>There are no Outstanding Receivables right now.</>
+        <>There are no Defaulter Pending Receivables right now.</>
       )}
     </>
   );
@@ -458,7 +377,8 @@ function Inner() {
             number below is still shown, just as a label on a bar/hero
             stat instead of a standalone card. */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {isWidgetVisible("overview.summaryNet") && <div className="rounded-xl border border-slate-200 bg-white p-5 flex flex-col items-center justify-center text-center">
+          {isWidgetVisible("overview.summaryNet") && <div className="relative rounded-xl border border-slate-200 bg-white p-5 flex flex-col items-center justify-center text-center">
+            <span className="absolute right-3 top-3 rounded bg-slate-200 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-slate-600">All-time</span>
             <HeroStat
               label="Net Position"
               value={inr(Math.abs(netSurplus))}
@@ -470,21 +390,26 @@ function Inner() {
           </div>}
 
           {isWidgetVisible("overview.summaryCollection") && <div className="rounded-xl border border-slate-200 bg-white p-5">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-3">Collection Progress</div>
+            <div className="mb-3 flex items-center justify-between">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Collection Progress</div>
+              <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-slate-600">All-time</span>
+            </div>
             <ProgressBar
-              label="Current-period maintenance dues collected"
-              value={currentPeriodDuesCollected}
-              max={expectedCollection}
-              valueLabel={`${inr(currentPeriodDuesCollected)} of ${inr(expectedCollection)} current-period target · ${inr(Math.abs(collectionTargetDifference))} shortfall. ${inr(additionalMaintenanceReceipts)} additional maintenance receipts include arrears paid in this period.`}
+              label="Maintenance collection"
+              value={collectionProgress.collected}
+              max={collectionProgress.expected}
               tone="blue"
             />
             <div className="text-[11px] text-amber-600 font-medium mt-3">
-              {inr(cumulativeOutstandingDue)} outstanding from residents (all-time)
+              {inr(cumulativeOutstandingDue)} Defaulter Pending Receivables (all-time)
             </div>
           </div>}
 
           {isWidgetVisible("overview.summaryIncomeExpense") && <div className="rounded-xl border border-slate-200 bg-white p-5">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-3">Income vs Expense &middot; {periodLabel}</div>
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Income vs Expense</div>
+              <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-slate-600">All-time</span>
+            </div>
             <ComparisonBar label="Received" value={totalIncome} max={maxIncomeExpense} tone="emerald" />
             <ComparisonBar label="Expense" value={totalExpense} max={maxIncomeExpense} tone="rose" />
           </div>}
@@ -506,21 +431,21 @@ function Inner() {
                   <div className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Account 1</div>
                   <div className="mt-1 font-semibold text-slate-800">Operating Bank Account</div>
                 </div>
-                <span className="rounded-full bg-pink-50 px-2 py-1 text-[10px] font-semibold text-pink-700">Contingency + Unrestricted</span>
+                <span className="rounded-full bg-pink-50 px-2 py-1 text-[10px] font-semibold text-pink-700">Contingency Fund + Operating Cash</span>
               </div>
               <div className="mt-3 text-2xl font-bold tracking-tight text-slate-900">{inr(bankBalance)}</div>
               <div className="mt-1 text-xs text-slate-500">Cash available in the society’s regular operating account.</div>
               <div className="mt-4 flex h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
-                <div className="h-full bg-pink-400" style={{ width: `${contingencyShareOfBank}%` }} title={`Ring-fenced contingency: ${contingencyShareOfBank.toFixed(1)}%`} />
-                <div className="h-full bg-yellow-400" style={{ width: `${unrestrictedShareOfBank}%` }} title={`Unrestricted operating cash: ${unrestrictedShareOfBank.toFixed(1)}%`} />
+                <div className="h-full bg-pink-400" style={{ width: `${contingencyShareOfBank}%` }} title={`Contingency Fund: ${contingencyShareOfBank.toFixed(1)}%`} />
+                <div className="h-full bg-yellow-400" style={{ width: `${unrestrictedShareOfBank}%` }} title={`Operating Cash: ${unrestrictedShareOfBank.toFixed(1)}%`} />
               </div>
               <div className="mt-2 grid gap-2 sm:grid-cols-2">
                 <div className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
-                  <div className="text-[11px] text-slate-500">● Ring-fenced contingency</div>
+                  <div className="text-[11px] text-slate-500">● Contingency Fund</div>
                   <div className="mt-1 font-semibold text-slate-800">{inr(contingencyCash)} <span className="text-[11px] text-pink-600">{contingencyShareOfBank.toFixed(1)}%</span></div>
                 </div>
                 <div className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
-                  <div className="text-[11px] text-slate-500">● Unrestricted operating cash</div>
+                  <div className="text-[11px] text-slate-500">● Operating Cash</div>
                   <div className="mt-1 font-semibold text-slate-800">{inr(unrestrictedCash)} <span className="text-[11px] text-yellow-700">{unrestrictedShareOfBank.toFixed(1)}%</span></div>
                 </div>
               </div>
@@ -538,17 +463,17 @@ function Inner() {
               <div className="mt-1 text-xs text-slate-500">Latest accumulated corpus snapshot for {corpusSnapshotLabel}.</div>
               <div className="mt-4 rounded-lg bg-violet-50 p-3 text-xs text-violet-900">
                 <div className="font-semibold">Long-term, protected corpus</div>
-                <div className="mt-1 text-violet-700">Kept untouched and separate from the operating account. It is not used in the contingency/unrestricted split.</div>
+                <div className="mt-1 text-violet-700">Kept separate from the operating account and outside the Contingency Fund/Operating Cash split. This amount excludes unrealised interest not yet received or credited.</div>
               </div>
             </div>
           </div>
 
-          <div className="mt-4 flex items-center justify-between gap-4 rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3">
-            <div>
-              <div className="text-xs font-semibold text-slate-700">Total funds across both bank accounts</div>
-              <div className="text-[11px] text-slate-500">Combined reference only; the funds remain in separate accounts.</div>
+          <div className="mt-4 flex items-center justify-between gap-4 rounded-xl border border-blue-200 bg-blue-50 p-4 shadow-sm">
+            <div className="border-l-4 border-blue-500 pl-3">
+              <div className="text-xs font-bold uppercase tracking-wide text-blue-950">Total funds across both bank accounts</div>
+              <div className="mt-1 text-[11px] text-blue-700">Combined reference only; the funds remain in separate accounts.</div>
             </div>
-            <div className="text-lg font-bold text-slate-900">{inr(totalAcrossBankAccounts)}</div>
+            <div className="shrink-0 rounded-lg border border-blue-200 bg-blue-100 px-4 py-2.5 text-xl font-extrabold text-blue-950 shadow-sm">{inr(totalAcrossBankAccounts)}</div>
           </div>
 
           <details className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
@@ -557,8 +482,9 @@ function Inner() {
               <div className="space-y-2">
                 <div className="font-semibold text-slate-800">Account 1 · Operating Bank Account</div>
                 <p className="rounded bg-slate-100 p-2">Opening balance {inr(trueOpeningAnchor)} ({openingBalanceLabel}) + received income {inr(allTimeCollection)} ({allTimePeriodLabel}) − expenses {inr(allTimeExpense)} ({allTimePeriodLabel}) = <strong>{inr(bankBalance)}</strong>.</p>
+                <p>Total Expected Income = {inr(totalIncome)} received income + {inr(cumulativeOutstandingDue)} Defaulter Pending Receivables + {inr(trueOpeningAnchor)} opening balance.</p>
                 <p>Contingency of <strong>{inr(contingencyCash)}</strong> is the applicable share of maintenance actually collected during {allTimePeriodLabel}. It is already within the operating account.</p>
-                <p>{inr(bankBalance)} − {inr(contingencyCash)} contingency = <strong>{inr(unrestrictedCash)}</strong> unrestricted operating cash.</p>
+                <p>{inr(bankBalance)} − {inr(contingencyCash)} contingency = <strong>{inr(unrestrictedCash)}</strong> Operating Cash.</p>
               </div>
               <div className="space-y-2">
                 <div className="font-semibold text-slate-800">Account 2 · Corpus Account</div>
@@ -585,15 +511,17 @@ function Inner() {
             value={inr(expectedCollection)} 
             subText={`TARGET COLLECTION FOR ${periodLabel}`} 
             icon={<Target className="h-5 w-5 text-blue-500" />}
+            fixed
           />
           <MetricCard 
             label="MAINTENANCE RECEIPTS" 
             value={inr(collectedMaintenance)} 
             subText={`RECEIVED FOR ${periodLabel} · INCLUDES ARREARS PAYMENTS`} 
             icon={<CheckCircle2 className="h-5 w-5 text-green-500" />}
+            fixed
           />
           <MetricCard 
-            label="OUTSTANDING RECEIVABLES" 
+            label="DEFAULTER PENDING RECEIVABLES" 
             value={inr(cumulativeOutstandingDue)} 
             subText="CUMULATIVE DEFAULT · NOT FILTER-DEPENDENT" 
             icon={<AlertTriangle className="h-5 w-5 text-red-500" />}
@@ -605,6 +533,7 @@ function Inner() {
             value={inr(communityIncome)} 
             subText="RENT, PARKING, EVENTS, ETC." 
             icon={<Wallet className="h-5 w-5 text-teal-500" />}
+            fixed
           />
         </div>
       </DashboardSection>
@@ -613,7 +542,7 @@ function Inner() {
       {/* Section 2: Society Financial Position */}
       {isWidgetVisible("overview.financialPosition") && (
       <DashboardSection 
-        title="Society Financial Position" 
+        title={`Society Financial Position (${periodLabel})`} 
         icon={<Banknote className="h-5 w-5 text-green-600" />} 
         headerColor="bg-green-50 border-green-200"
       >
@@ -621,20 +550,23 @@ function Inner() {
 			<MetricCard 
 			  label="OPENING BALANCE" 
 			  value={inr(periodOpeningBalance)} 
-			  subText={`BALANCE AS OF START OF ${periodLabel}`} 
+			  subText={period[0]?.month ? `BALANCE BEFORE ${period[0].month.toUpperCase()} · OPENING ANCHOR RECORDED ${openingBalanceLabel.toUpperCase()}` : `OPENING ANCHOR RECORDED ${openingBalanceLabel.toUpperCase()}`} 
 			  icon={<Landmark className="h-5 w-5 text-slate-500" />}
+              fixed
 			/>
 			<MetricCard 
 			  label="TOTAL EXPECTED INCOME" 
 			  value={inr(totalExpectedIncome)} 
-			  subText={`TOTAL RECEIVED INCOME (${periodLabel}) + OUTSTANDING RECEIVABLES (${periodLabel}) + OPENING BALANCE`} 
+			  subText={`TOTAL RECEIVED INCOME (${periodLabel}) + DEFAULTER PENDING RECEIVABLES + OPENING BALANCE · ALL-TIME`}
 			  icon={<Target className="h-5 w-5 text-emerald-500" />}
+              fixed
 			/>
 			<MetricCard 
 			  label="TOTAL RECEIVED INCOME" 
 			  value={inr(totalIncome)} 
 			  subText="MAINTENANCE + OTHER INCOME · CLICK TO VIEW DETAILS" 
 			  icon={<TrendingUp className="h-5 w-5 text-green-500" />}
+              fixed
 			  to="/resident/drilldown"
 			  search={(((prev: any) => ({ ...prev, head: "income", category: undefined, vendor: undefined, line: undefined })) as any)}
 			/>
@@ -643,6 +575,7 @@ function Inner() {
 			  value={inr(totalExpense)} 
 			  subText={`OPERATING SPEND FOR ${periodLabel} · CLICK TO VIEW DETAILS`} 
 			  icon={<ShoppingCart className="h-5 w-5 text-gray-400" />}
+              fixed
 			  to="/resident/drilldown"
 			  search={(((prev: any) => ({ ...prev, head: "expense", category: undefined, vendor: undefined, line: undefined })) as any)}
 			/>
@@ -651,6 +584,7 @@ function Inner() {
             value={inr(netSurplus)} 
             subText={netSurplus >= 0 ? "SAVINGS RETAINED" : "SHORTFALL TO COVER"} 
             icon={<PiggyBank className={`h-5 w-5 ${netSurplus >= 0 ? "text-green-600" : "text-red-500"}`} />}
+            fixed
             footer={
               <div className={`flex items-center gap-1 text-xs font-medium mt-2 ${netSurplus >= 0 ? "text-green-600" : "text-red-600"}`}>
                 <div className={`h-2 w-2 rounded-full ${netSurplus >= 0 ? "bg-green-500" : "bg-red-500"}`} /> {netSurplus >= 0 ? "Positive" : "Negative"}
@@ -667,7 +601,7 @@ function Inner() {
         <Card className={topCardsClass}>
           <CardHeader>
             <CardTitle className="text-base">Top 5 income sources (excluding maintenance paid from residents)</CardTitle>
-            <CardDescription>Click any income category to drill down</CardDescription>
+            <CardDescription>Selected-period ranking · click any income category to drill down</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4 flex-1 overflow-hidden">
             {top5Income.length === 0 ? (
@@ -685,7 +619,7 @@ function Inner() {
                     {top5Income.map((income) => (
                       <Cell key={income.name} fill="var(--color-chart-2)"
                         onClick={() => {
-                          window.location.href = `/resident/drilldown?head=income&category=${encodeURIComponent(income.name)}`;
+                          window.location.href = `/resident/drilldown?period=${encodeURIComponent(periodValue)}&head=income&category=${encodeURIComponent(income.name)}`;
                         }} />
                     ))}
                     <LabelList dataKey="total" content={renderPercentLabel(top5IncomeTotal)} />
@@ -724,7 +658,7 @@ function Inner() {
         <Card className={topCardsClass}>
           <CardHeader>
             <CardTitle className="text-base">Top 5 expense categories</CardTitle>
-            <CardDescription>Click any expense category to drill down</CardDescription>
+            <CardDescription>Selected-period ranking · click any expense category to drill down</CardDescription>
           </CardHeader>
           <CardContent className="flex-1 overflow-hidden">
             {top5.length === 0 ? (
@@ -742,7 +676,7 @@ function Inner() {
                     {top5.map((c) => (
                       <Cell key={c.name} fill="var(--color-chart-1)"
                         onClick={() => {
-                          window.location.href = `/resident/drilldown?head=expense&category=${encodeURIComponent(c.name)}`;
+                          window.location.href = `/resident/drilldown?period=${encodeURIComponent(periodValue)}&head=expense&category=${encodeURIComponent(c.name)}`;
                         }} />
                     ))}
                     <LabelList dataKey="total" content={renderPercentLabel(top5Total)} />
@@ -780,7 +714,7 @@ function Inner() {
         <Card className={topCardsClass}>
           <CardHeader>
             <CardTitle className="text-base">Top 5 vendors by expense</CardTitle>
-            <CardDescription>Actual vendor spend click any vendor to drill down</CardDescription>
+            <CardDescription>Selected-period vendor spend · click any vendor to drill down</CardDescription>
           </CardHeader>
           <CardContent className="flex-1 overflow-hidden">
             {top5Vendors.length === 0 ? (
@@ -796,7 +730,7 @@ function Inner() {
                     {top5Vendors.map((v) => (
                       <Cell key={`${v.category}-${v.name}`} fill="var(--color-chart-3)"
                         onClick={() => {
-                          window.location.href = `/resident/drilldown?head=expense&category=${encodeURIComponent(v.category)}&vendor=${encodeURIComponent(v.name)}`;
+                          window.location.href = `/resident/drilldown?period=${encodeURIComponent(periodValue)}&head=expense&category=${encodeURIComponent(v.category)}&vendor=${encodeURIComponent(v.name)}`;
                         }} />
                     ))}
                     <LabelList dataKey="total" content={renderPercentLabel(top5VendorTotal)} />
@@ -875,17 +809,17 @@ function Inner() {
                   <div
                     className="h-full bg-pink-400"
                     style={{ width: `${contingencyShareOfBank}%` }}
-                    title={`Contingency reserve (ring-fenced): ${inr(contingencyCash)}`}
+                    title={`Contingency Fund: ${inr(contingencyCash)}`}
                   />
                   <div
                     className="h-full bg-yellow-400"
                     style={{ width: `${100 - contingencyShareOfBank}%` }}
-                    title={`Unrestricted / freely usable: ${inr(unrestrictedCash)}`}
+                    title={`Operating Cash: ${inr(unrestrictedCash)}`}
                   />
                 </div>
                 <div className="flex items-center justify-between w-full mt-1 text-[9px] text-gray-500 leading-tight">
                   <span>● <span className="text-pink-500 font-medium">Contingency</span> {inr(contingencyCash)}</span>
-                  <span><span className="text-yellow-600 font-medium">Unrestricted</span> {inr(unrestrictedCash)} ●</span>
+                  <span><span className="text-yellow-600 font-medium">Operating Cash</span> {inr(unrestrictedCash)} ●</span>
                 </div>
               </div>
             }
@@ -1264,7 +1198,7 @@ function MetricCard({ label, value, subText, icon, footer, className, valueClass
 // and bolder than the detail-section MetricCards on purpose -- this is the
 // only row a casual resident needs to read. Color is used sparingly and
 // only where it's a genuine signal (green/red on Net Position, amber on
-// Outstanding Receivables) so it doesn't turn into decoration.
+// Defaulter Pending Receivables) so it doesn't turn into decoration.
 function HeroStat({ label, value, sub, tone, icon, hero }: {
   label: string;
   value: string;
@@ -1294,11 +1228,11 @@ function ProgressBar({ label, value, max, valueLabel, tone = "blue" }: {
   label: string;
   value: number;
   max: number;
-  valueLabel: string;
+  valueLabel?: string;
   tone?: "blue" | "emerald" | "rose";
 }) {
-  const pct = max > 0 ? (value / max) * 100 : 0;
-  const barPct = Math.min(100, Math.max(0, pct));
+  const pct = max > 0 ? Math.min(100, Math.max(0, (value / max) * 100)) : 0;
+  const barPct = pct;
   const barColor = tone === "emerald" ? "bg-emerald-500" : tone === "rose" ? "bg-rose-500" : "bg-blue-500";
   return (
     <div>
@@ -1309,7 +1243,7 @@ function ProgressBar({ label, value, max, valueLabel, tone = "blue" }: {
       <div className="h-2.5 w-full bg-gray-100 rounded-full overflow-hidden">
         <div className={`h-full rounded-full ${barColor}`} style={{ width: `${barPct}%` }} />
       </div>
-      <div className="text-[11px] text-slate-400 mt-1">{valueLabel}</div>
+      {valueLabel && <div className="text-[11px] text-slate-400 mt-1">{valueLabel}</div>}
     </div>
   );
 }

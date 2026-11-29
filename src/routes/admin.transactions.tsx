@@ -110,6 +110,7 @@ function Inner() {
 
   const filtered = useMemo(() => {
     return rows.filter((r) => {
+      if (/^accounting adjustments?$/i.test(r.category)) return false;
       if (month === "period" && !activeLabels.includes(r.month)) return false;
       if (month !== "all" && month !== "period" && r.month !== month) return false;
       if (head !== "all" && r.head !== head) return false;

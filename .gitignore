@@ -38,6 +38,7 @@ ETL/processed/Receipt-analysis*
 src/routes/resident.overview_*
 src/routes/Back/*
 backups/*
+scripts/backups/apf*
 
 # Editor directories and files
 .vscode/*

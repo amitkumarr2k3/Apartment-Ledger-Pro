@@ -2,6 +2,7 @@ import { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { pool, withTx } from "../db";
 import { audit } from "../audit";
+import { importResidents, parseResidentWorkbook } from "../../scripts/import-residents";
 
 const Body = z.object({
   email: z.string().email(),
@@ -38,6 +39,39 @@ export async function routes(app: FastifyInstance) {
     );
     // Prefer explicit flat_code text column; fall back to flats join code
     return rows.map((r) => ({ ...r, flat_code: r.flat_code ?? r.flat_code_join ?? null }));
+  });
+
+  app.post("/bulk-import", async (req, reply) => {
+    const p = req.user;
+    const file = await (req as any).file();
+    if (!file) return reply.code(400).send({ error: "no_file" });
+    if (!/\.xlsx$/i.test(file.filename)) {
+      return reply.code(400).send({ error: "xlsx_file_required" });
+    }
+
+    try {
+      const parsed = await parseResidentWorkbook(await file.toBuffer());
+      if (!parsed.residents.length) {
+        return reply.code(400).send({ error: "no_valid_residents", summary: parsed.summary });
+      }
+      const client = await pool.connect();
+      try {
+        const result = await importResidents(
+          client,
+          p.cid,
+          file.filename,
+          parsed.residents,
+          parsed.flatMappings,
+          p.email,
+          p.sub,
+        );
+        return reply.send({ ...result, summary: parsed.summary });
+      } finally {
+        client.release();
+      }
+    } catch (error: any) {
+      return reply.code(400).send({ error: "resident_import_failed", message: error?.message ?? String(error) });
+    }
   });
 
   app.post("/", async (req, reply) => {

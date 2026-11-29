@@ -113,7 +113,7 @@ az containerapp create `
     JWT_SECRET=secretref:jwt-secret `
     AUTH_ENABLED=true `
     NODE_ENV=production `
-    SUPERADMIN_EMAIL=admin@example.com `
+    SUPERADMIN_EMAIL=admin@cgboulevard.com `
     SMTP_HOST=<your-smtp-host> `
     SMTP_PORT=587 `
     APP_URL=https://<web-app-fqdn-from-part-7>
@@ -142,7 +142,7 @@ az containerapp job create `
   --replica-completion-count 1 `
   --cpu 0.25 --memory 0.5Gi `
   --secrets db-url="<your-neon-connection-string>" `
-  --env-vars DATABASE_URL=secretref:db-url SEED_ON_MIGRATE=true SUPERADMIN_EMAIL=admin@example.com `
+  --env-vars DATABASE_URL=secretref:db-url SEED_ON_MIGRATE=true SUPERADMIN_EMAIL=admin@cgboulevard.com `
   --command "sh" "./docker-entrypoint.sh" "migrate"
 
 # Trigger it once

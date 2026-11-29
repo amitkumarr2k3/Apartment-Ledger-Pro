@@ -13,6 +13,7 @@ RUN npx tsc -p tsconfig.json
 FROM node:20-alpine
 WORKDIR /app
 RUN apk add --no-cache \
+	postgresql-client \
 	python3 \
 	py3-pip \
 	py3-pandas \

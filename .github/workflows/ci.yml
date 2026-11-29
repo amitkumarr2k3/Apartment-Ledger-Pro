@@ -29,7 +29,7 @@ jobs:
         env:
           DATABASE_URL: postgres://apf:apf@localhost:5432/apartment_finance
           SEED_ON_MIGRATE: "true"
-          SUPERADMIN_EMAIL: admin@example.com
+          SUPERADMIN_EMAIL: admin@cgboulevard.com
         run: node dist/scripts/migrate.js
       - name: Test
         working-directory: backend

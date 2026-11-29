@@ -40,6 +40,21 @@ function authHeader(): HeadersInit {
   return {};
 }
 
+export function formatAuditTimestamp(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).format(date) + " IST";
+}
+
 function summarise(row: any): string {
   const after = row.after ?? {};
   if (row.action === "import" && after?.kind) {
@@ -59,7 +74,7 @@ async function fetchAudit(): Promise<AuditRow[]> {
   const j = await r.json();
   return (j.rows as any[]).map((row): AuditRow => ({
     id: String(row.id),
-    at: String(row.at).replace("T", " ").slice(0, 19),
+    at: row.at_ist ? String(row.at_ist) : formatAuditTimestamp(String(row.at)),
     actor: row.actor_email ?? "system",
     action: row.action,
     entity: row.entity,
@@ -120,7 +135,7 @@ function Page() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-emerald-500" /> Immutable activity log</CardTitle>
-          <CardDescription>Every create / update / delete / login / import / upload is captured with actor, target entity, IP and timestamp.</CardDescription>
+          <CardDescription>Every create / update / delete / login / import / upload is captured with actor, target entity, IP and timestamp. Times shown in IST.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid gap-2 sm:grid-cols-4">
@@ -148,7 +163,7 @@ function Page() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="w-[170px]">When</TableHead>
+                  <TableHead className="w-[190px]">When (IST)</TableHead>
                   <TableHead>Actor</TableHead>
                   <TableHead>Action</TableHead>
                   <TableHead>Entity</TableHead>
