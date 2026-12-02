@@ -306,18 +306,25 @@ done
 # Replace the edge proxy only after the new upstream services are healthy.
 echo "Switching the web proxy to the new release..."
 docker compose "${compose_args[@]}" up -d --force-recreate --no-deps web
+web_id="$(docker compose "${compose_args[@]}" ps --status running -q web)"
+if [[ -n "$web_id" ]]; then
+  docker exec "$web_id" rm -f /usr/share/nginx/html/maintenance.enabled >/dev/null 2>&1 || true
+fi
 
 for attempt in $(seq 1 60); do
   if curl -fsS http://127.0.0.1/health >/dev/null 2>&1 && \
+     curl -fsS http://127.0.0.1/ >/dev/null 2>&1 && \
      curl -fsS http://127.0.0.1:4010/ready >/dev/null 2>&1; then
     echo "Stack health checks passed"
     docker compose "${compose_args[@]}" ps
     break
   fi
   if [[ "$attempt" == "60" ]]; then
-    echo "Stack failed health checks" >&2
+    echo "Stack failed end-to-end health checks" >&2
     docker compose "${compose_args[@]}" ps >&2 || true
     docker compose "${compose_args[@]}" logs api web ssr db --tail=100 >&2 || true
+    echo "Proxy root response:" >&2
+    curl -si http://127.0.0.1/ | head -30 >&2 || true
     exit 1
   fi
   sleep 2
@@ -386,6 +393,16 @@ for service in db api ssr web; do
     exit 1
   fi
 done
+
+if ! curl -fsS http://127.0.0.1/ >/dev/null; then
+  echo "Refusing release success: public proxy is not serving the application" >&2
+  curl -si http://127.0.0.1/ | head -30 >&2 || true
+  exit 1
+fi
+web_id="$(docker compose "${compose_args[@]}" ps --status running -q web)"
+if [[ -n "$web_id" ]]; then
+  docker exec "$web_id" rm -f /usr/share/nginx/html/maintenance.enabled >/dev/null 2>&1 || true
+fi
 
 echo "Release retained: release-$TAG.tar"
 docker compose "${compose_args[@]}" ps

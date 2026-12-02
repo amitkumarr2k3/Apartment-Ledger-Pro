@@ -161,6 +161,25 @@ export async function routes(app: FastifyInstance) {
           );
         }
 
+        const incomingRefs = rows.map((row) => String(row.source_ref ?? "").trim()).filter(Boolean);
+        const distinctIncomingRefs = [...new Set(incomingRefs)];
+        const importedCheck = await c.query(
+          `SELECT COUNT(*)::int AS count
+           FROM transactions
+           WHERE community_id=$1 AND source_ref = ANY($2::text[])`,
+          [p.cid, distinctIncomingRefs],
+        );
+        if (distinctIncomingRefs.length !== rows.length) {
+          throw new Error(
+            `ETL input contains ${rows.length - distinctIncomingRefs.length} duplicate source reference(s); replacement was rolled back`,
+          );
+        }
+        if (importedCheck.rows[0]?.count !== rows.length) {
+          throw new Error(
+            `Import reconciliation failed: expected ${rows.length} transaction(s), found ${importedCheck.rows[0]?.count ?? 0}; replacement was rolled back`,
+          );
+        }
+
         await c.query(`UPDATE import_batches SET status=$2 WHERE id=$1`, [
           importBatchId,
           failed === 0 ? "committed" : inserted === 0 ? "failed" : "partial",
@@ -203,6 +222,7 @@ export async function routes(app: FastifyInstance) {
           : "ETL process completed and transactions imported",
         stats: {
           backup: transactionBackup,
+          inputRows: rows.length,
           inputFiles: inputFiles.length,
           outputFiles: result.outputFiles?.length ?? 0,
           transactionsImported: inserted,

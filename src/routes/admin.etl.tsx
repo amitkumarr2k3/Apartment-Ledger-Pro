@@ -263,8 +263,9 @@ function Page() {
                           : ""}
                       </p>
                       <p>
-                        <strong>Transactions Imported:</strong>{" "}
-                        {uploadMutation.data.stats?.transactionsImported || 0}
+                        <strong>Transactions Reconciled:</strong>{" "}
+                        {uploadMutation.data.stats?.transactionsImported || 0} of{" "}
+                        {uploadMutation.data.stats?.inputRows || 0}
                       </p>
                       <p>
                         <strong>Failed Rows:</strong>{" "}
