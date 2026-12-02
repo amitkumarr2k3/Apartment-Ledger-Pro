@@ -2,6 +2,9 @@ import pandas as pd
 import yaml
 import re
 import shutil
+import os
+import time
+import subprocess
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -62,6 +65,13 @@ line_item_aliases = {
         re.sub(r"\s+", " ", str(k).strip()).lower(): v
         for k, v in cfg.get("line_item_aliases", {}).items()
     }.items()
+}
+report_line_item_aliases = {
+    report_name: {
+        re.sub(r"\s+", " ", str(source).strip()).lower(): str(target).strip()
+        for source, target in aliases.items()
+    }
+    for report_name, aliases in cfg.get("report_line_item_aliases", {}).items()
 }
 
 for line_item, candidates in list(vendor_candidates.items()):
@@ -308,8 +318,28 @@ def norm(x):
     ).lower()
 
 
-def canonical_line_item(value):
+def source_dataset_for(file):
+    stem = file.stem
+    stem = re.sub(
+        r"_(expense|receipt|income|collection|vendor)_\d+$",
+        "",
+        stem,
+        flags=re.IGNORECASE,
+    )
+    stem = re.sub(r"[^a-z0-9]+", "-", stem.strip(), flags=re.IGNORECASE).strip("-").lower()
+    return stem or "etl-input"
+
+
+def source_ref_for(source_dataset, semantic_ref):
+    return f"ETL|{source_dataset}|{semantic_ref}"
+
+
+def canonical_line_item(value, report_type=None):
     raw = str(value).strip()
+    if report_type and report_type in report_line_item_aliases:
+        report_alias = report_line_item_aliases[report_type].get(norm(raw))
+        if report_alias:
+            return report_alias
     return line_item_aliases.get(norm(raw), raw)
 
 # -------------------------------------------------------
@@ -376,6 +406,7 @@ EXPECTED_COLUMNS = [
     "amount",
     "direction",
     "flat_code",
+    "source_dataset",
     "source_ref",
 ]
 
@@ -489,6 +520,8 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                         amount = float(str(amt).replace(",", "").strip())
                     except (TypeError, ValueError):
                         continue
+                    if amount == 0:
+                        continue
 
                     multiplier = cfg.get("collection_amount_multipliers", {}).get(ledger)
                     if multiplier is not None:
@@ -520,9 +553,7 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                         flat_code = f"OUT-CUR-{year_num}-{month_num:02d}"
 
                     date_value = f"{year_num}-{month_num:02d}-01"
-                    source_ref = ""
-                    if head == "income":
-                        source_ref = f"C|{category}|{vendor}|{ledger}|{year_num}-{month_num:02d}"
+                    source_ref = f"C|{category}|{vendor}|{ledger}|{year_num}-{month_num:02d}"
 
                     rows.append({
                         "date": date_value,
@@ -534,7 +565,8 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                         "amount": amount,
                         "direction": "C",
                         "flat_code": flat_code,
-                        "source_ref": source_ref,
+                        "source_dataset": source_dataset_for(file),
+                        "source_ref": source_ref_for(source_dataset_for(file), source_ref),
                     })
 
             continue
@@ -633,6 +665,8 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                     amount = float(str(amt).replace(",", "").strip())
                 except (TypeError, ValueError):
                     continue
+                if amount == 0:
+                    continue
 
                 multiplier = cfg.get("collection_amount_multipliers", {}).get(ledger)
                 if multiplier is not None:
@@ -661,9 +695,7 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                     flat_code = f"OUT-CUR-{year_num}-{month_num:02d}"
 
                 date_value = f"{year_num}-{month_num:02d}-01"
-                source_ref = ""
-                if head == "income":
-                    source_ref = f"C|{category}|{vendor}|{ledger}|{year_num}-{month_num:02d}"
+                source_ref = f"C|{category}|{vendor}|{ledger}|{year_num}-{month_num:02d}"
 
                 rows.append({
                     "date": date_value,
@@ -675,7 +707,8 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                     "amount": amount,
                     "direction": "C",
                     "flat_code": flat_code,
-                    "source_ref": source_ref,
+                    "source_dataset": source_dataset_for(file),
+                    "source_ref": source_ref_for(source_dataset_for(file), source_ref),
                 })
 
     except Exception as ex:
@@ -705,6 +738,10 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
     try:
 
         name = file.name.lower()
+        is_income_analysis = (
+            "incomeanalysis" in re.sub(r"[^a-z0-9]", "", name)
+            or "_income_" in name
+        )
 
         head = (
             "expense"
@@ -821,8 +858,8 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
             if source_ledger.lower() == "total":
                 continue
 
-            ledger = canonical_line_item(source_ledger)
-
+            report_type = "income_analysis" if is_income_analysis else None
+            ledger = canonical_line_item(source_ledger, report_type)
             ledger_norm = norm(ledger)
 
             for mon, num in months.items():
@@ -844,27 +881,34 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                     else end_year
                 )
 
+                row_head = head
                 category = (
                     expense_map
-                    if head == "expense"
+                    if row_head == "expense"
                     else income_map
                 ).get(
                     ledger_norm,
                     "Uncategorized"
                 )
+                reference_category = cfg.get("collection_reference_categories", {}).get(ledger)
+                if is_income_analysis and reference_category:
+                    row_head = "reference"
+                    category = reference_category
 
                 vendor_info = {}
                 source_ledger_norm = norm(source_ledger)
+                preferred_vendor_key = ledger if row_head == "reference" else source_ledger
+                preferred_vendor_norm = norm(preferred_vendor_key)
 
                 for k, vv in vendors.items():
 
                     if norm(k) in {source_ledger_norm, ledger_norm}:
                         vendor_info = vv
-                        if norm(k) == source_ledger_norm:
+                        if norm(k) == preferred_vendor_norm:
                             break
 
                 vendor = resolve_vendor_label(
-                    source_ledger,
+                    preferred_vendor_key,
                     vendor_info.get("vendor", "Individual")
                 )
 
@@ -879,7 +923,7 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                             f"{yr}-{num:02d}-01",
 
                         "head":
-                            head,
+                            row_head,
 
                         "category":
                             category,
@@ -902,12 +946,19 @@ for file in Path(INPUT_DIR).glob("*.xls*"):
                         "flat_code":
                             "",
 
+                        "source_dataset":
+                            source_dataset_for(file),
+
                         "source_ref":
-                            f"{direction}|"
-                            f"{category}|"
-                            f"{vendor}|"
-                            f"{ledger}|"
-                            f"{yr}-{num:02d}"
+                            source_ref_for(
+                                source_dataset_for(file),
+                                ("INCOME-ANALYSIS|" if is_income_analysis else "")
+                                + f"{direction}|"
+                                f"{category}|"
+                                f"{vendor}|"
+                                f"{ledger}|"
+                                f"{yr}-{num:02d}"
+                            )
                     }
                 )
 
@@ -952,6 +1003,33 @@ output_df["date"] = pd.to_datetime(
     errors="coerce"
 ).dt.strftime("%Y-%m-%d")
 
+# A month is imported only after it has closed. Reprocessing the same report
+# during a later month will naturally include the previously skipped month.
+current_month = datetime.now().strftime("%Y-%m")
+output_df = output_df[
+    ~output_df["date"].astype(str).str.startswith(current_month + "-")
+].copy()
+
+# IncomeAnalysis is authoritative for Expected Collection when available.
+# Retain Collection/SQFT values only for months not supplied by that report.
+expected_mask = output_df["line_item"].eq("Expected Collection")
+income_analysis_mask = output_df["source_ref"].astype(str).str.contains(
+    r"\|INCOME-ANALYSIS\|", regex=True, na=False
+)
+overridden_dates = set(output_df.loc[expected_mask & income_analysis_mask, "date"])
+if overridden_dates:
+    output_df = output_df[
+        ~(
+            expected_mask
+            & output_df["date"].isin(overridden_dates)
+            & ~income_analysis_mask
+        )
+    ].copy()
+    output_df = output_df.drop_duplicates(
+        subset=["date", "head", "category", "line_item", "source_ref"],
+        keep="last",
+    )
+
 # Add configured final reference entries exactly once, at the end of the CSV.
 opening_balance_line = "True Opening Balance"
 output_df = output_df[
@@ -962,22 +1040,74 @@ output_df = output_df[
 for entry in cfg.get("final_reference_entries", []):
     final_entry = {column: entry.get(column, "") for column in EXPECTED_COLUMNS}
     final_entry["amount"] = normalize_amount(final_entry["amount"])
+    if not final_entry["source_dataset"]:
+        final_entry["source_dataset"] = "configured-final-reference"
+    if not final_entry["source_ref"]:
+        final_entry["source_ref"] = source_ref_for(
+            final_entry["source_dataset"],
+            f"REF|{final_entry['category']}|{final_entry['line_item']}|{final_entry['date']}",
+        )
     output_df = pd.concat(
         [output_df, pd.DataFrame([final_entry], columns=EXPECTED_COLUMNS)],
         ignore_index=True,
     )
 
-# CSV Export
-output_df.to_csv(
-    OUTPUT_CSV,
-    index=False
-)
+def close_output_in_excel(*output_paths):
+    if os.name != "nt":
+        return
+
+    targets = [str(Path(path).resolve()) for path in output_paths]
+    target_literals = ",".join(
+        "'" + target.replace("'", "''") + "'" for target in targets
+    )
+    script = f"""
+$targets = @({target_literals})
+try {{
+    $excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')
+}} catch {{ exit 0 }}
+foreach ($target in $targets) {{
+    foreach ($workbook in @($excel.Workbooks)) {{
+        if ([IO.Path]::GetFullPath($workbook.FullName) -ieq [IO.Path]::GetFullPath($target)) {{
+            $workbook.Close($false)
+        }}
+    }}
+}}
+"""
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+
+
+def replace_output(temp_path, output_path):
+    for attempt in range(5):
+        try:
+            os.replace(temp_path, output_path)
+            return
+        except PermissionError:
+            if attempt == 0:
+                close_output_in_excel(output_path)
+            if attempt == 4:
+                temp_path.unlink(missing_ok=True)
+                raise
+            time.sleep(0.25)
+
+
+# Export atomically so a UI download cannot observe a partially written file.
+csv_path = Path(OUTPUT_CSV)
+csv_temp = csv_path.with_suffix(f".tmp-{os.getpid()}.csv")
+output_df.to_csv(csv_temp, index=False)
+replace_output(csv_temp, csv_path)
 
 # Excel Export with date formatting. Keep CSV generation successful even
 # if transactions.xlsx is currently open and locked by Excel.
+xlsx_path = Path(OUTPUT_XLSX)
+xlsx_temp = xlsx_path.with_suffix(f".tmp-{os.getpid()}.xlsx")
 try:
     with pd.ExcelWriter(
-        OUTPUT_XLSX,
+        xlsx_temp,
         engine="openpyxl"
     ) as writer:
 
@@ -997,7 +1127,9 @@ try:
                 row=row,
                 column=date_col_idx
             ).number_format = "yyyy-mm-dd"
+    replace_output(xlsx_temp, xlsx_path)
 except PermissionError:
+    xlsx_temp.unlink(missing_ok=True)
     print(
         f"Warning: could not update {OUTPUT_XLSX} because it is open or locked; "
         "the CSV output was generated successfully."

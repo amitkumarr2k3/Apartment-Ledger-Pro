@@ -112,7 +112,7 @@ export function FileUploadZone({
           dragActive
             ? "border-primary/50 bg-primary/5"
             : "border-muted-foreground/25 hover:border-primary/30 hover:bg-primary/2",
-          disabled && "opacity-50 cursor-not-allowed"
+          disabled && "opacity-50 cursor-not-allowed",
         )}
         onClick={() => !disabled && fileInputRef.current?.click()}
       >
@@ -188,12 +188,7 @@ export function FileUploadZone({
           ))}
 
           {files.some((f) => f.status !== "uploading") && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={removeAllFiles}
-              className="w-full text-xs"
-            >
+            <Button variant="ghost" size="sm" onClick={removeAllFiles} className="w-full text-xs">
               Clear all
             </Button>
           )}
@@ -215,7 +210,9 @@ export function ETLFileUploadZone({
   disabled?: boolean;
 }) {
   const [files, setFiles] = useState<{ file: File; kind: string; id: string }[]>([]);
-  const [selectedKind, setSelectedKind] = useState<"expense" | "receipt" | "collection" | "vendor" | null>(null);
+  const [selectedKind, setSelectedKind] = useState<
+    "expense" | "receipt" | "income" | "collection" | "vendor" | null
+  >(null);
 
   const handleFileSelected = (selectedFiles: File[]) => {
     if (!selectedKind || selectedFiles.length === 0) {
@@ -244,6 +241,7 @@ export function ETLFileUploadZone({
     const icons: Record<string, React.ReactNode> = {
       expense: "📊",
       receipt: "📄",
+      income: "💰",
       collection: "🏦",
       vendor: "🏢",
     };
@@ -252,8 +250,8 @@ export function ETLFileUploadZone({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {(["expense", "receipt", "collection", "vendor"] as const).map((kind) => (
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+        {(["expense", "receipt", "income", "collection", "vendor"] as const).map((kind) => (
           <Button
             key={kind}
             variant={selectedKind === kind ? "default" : "outline"}
@@ -286,9 +284,7 @@ export function ETLFileUploadZone({
                   <span className="text-lg">{getFileIcon(item.kind)}</span>
                   <div className="min-w-0">
                     <p className="text-sm font-medium truncate">{item.file.name}</p>
-                    <p className="text-xs text-muted-foreground capitalize">
-                      Type: {item.kind}
-                    </p>
+                    <p className="text-xs text-muted-foreground capitalize">Type: {item.kind}</p>
                   </div>
                 </div>
 

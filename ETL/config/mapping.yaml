@@ -23,6 +23,9 @@ line_item_aliases:
   Creaatio: Salon
   Creche: Day Care
   Laundry Pro: Laundry
+report_line_item_aliases:
+  income_analysis:
+    Maintenance Charge: Expected Collection
 expense_categories:
   Utilities:
   - Airtel Postpaid Connection

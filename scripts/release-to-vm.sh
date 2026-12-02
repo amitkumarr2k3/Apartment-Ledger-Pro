@@ -34,8 +34,8 @@ Notes:
   - Recommended for prod: keep a separate untracked file (for example, .env.prod)
     and pass it via --env-file .env.prod.
   - This script does not copy source code; only images + compose/env runtime files.
-  - Before starting, stale app containers are removed and database volumes are preserved.
-  - Old release archives and superseded app image tags are pruned only after health checks pass.
+  - Services are replaced in dependency order while the existing web proxy stays online.
+  - Database volumes are preserved, and stale archives/images are pruned only after health checks pass.
 EOF
 }
 
@@ -205,34 +205,32 @@ scp "${SSH_OPTS[@]}" "$ENV_FILE" "$HOST:~/$REMOTE_DIR/.env"
 echo "[4/7] Loading images on VM..."
 ssh "${SSH_OPTS[@]}" "$HOST" "cd \"\$HOME/$REMOTE_DIR\" && docker load -i \"$RELEASE_TAR\""
 
-echo "[5/7] Removing stale app containers and MailHog..."
-ssh "${SSH_OPTS[@]}" "$HOST" bash -s -- "$PROJECT_NAME" <<'REMOTE'
+echo "[5/7] Activating the maintenance page and preparing the in-place release..."
+ssh "${SSH_OPTS[@]}" "$HOST" bash -s -- "$PROJECT_NAME" "$TAG" "$REMOTE_DIR" "$MODE" <<'REMOTE'
 set -euo pipefail
 PROJECT_NAME="$1"
+TAG="$2"
+REMOTE_DIR="$3"
+MODE="$4"
 
-# Remove containers from a previous Compose project, including containers
-# that publish the ports needed by this application.
-for project in "deploy" "$PROJECT_NAME"; do
-  container_ids="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
-  if [[ -n "$container_ids" ]]; then
-    docker rm -f $container_ids >/dev/null
-  fi
-done
+cd "$HOME/$REMOTE_DIR"
+export APP_IMAGE_TAG="$TAG"
+compose_args=(-p "$PROJECT_NAME" -f docker-compose.yml -f docker-compose.images.yml)
+if [[ "$MODE" == "prod" ]]; then
+  compose_args+=(-f docker-compose.prod.yml -f docker-compose.https.yml)
+fi
 
-for name_pattern in 'deploy-*' 'apartment-ledger-pro-*'; do
-  container_ids="$(docker ps -aq --filter "name=$name_pattern")"
-  if [[ -n "$container_ids" ]]; then
-    docker rm -f $container_ids >/dev/null
-  fi
-done
+# Mark the currently running proxy for maintenance before replacing any app
+# service. The marker is local to the old container, so it disappears when the
+# healthy replacement web container starts. On a first deployment there is no
+# web container to mark; the nginx image already contains the fallback page.
+web_id="$(docker compose "${compose_args[@]}" ps --status running -q web)"
+if [[ -n "$web_id" ]]; then
+  docker exec "$web_id" sh -c 'touch /usr/share/nginx/html/maintenance.enabled' || true
+fi
 
-for port in 80 443 4010 5442; do
-  container_ids="$(docker ps -aq --filter "publish=$port")"
-  if [[ -n "$container_ids" ]]; then
-    docker rm -f $container_ids >/dev/null
-  fi
-done
-
+# MailHog is a retired development-only service and is removed without taking
+# down the live application stack.
 mailhog_ids="$(docker ps -aq --filter 'name=mailhog')"
 if [[ -n "$mailhog_ids" ]]; then
   docker rm -f $mailhog_ids >/dev/null 2>&1 || true
@@ -259,33 +257,59 @@ if [[ "$MODE" == "prod" ]]; then
   compose_args+=(-f docker-compose.prod.yml -f docker-compose.https.yml)
 fi
 
-# Let Docker Compose own dependency ordering: db -> migrate -> seed -> api -> ssr -> web.
-echo "Starting database, migrations, seed, and application services..."
-if ! docker compose "${compose_args[@]}" up -d --force-recreate --remove-orphans; then
-  echo "Compose stack startup failed" >&2
+# Replace the stack in safe stages. The existing web proxy remains available
+# to serve the maintenance page while migrations and the new application
+# containers are prepared; transient upstream 5xx responses use the same page.
+echo "Ensuring the database is available..."
+docker compose "${compose_args[@]}" up -d --no-deps db
+
+for attempt in $(seq 1 60); do
+  db_id="$(docker compose "${compose_args[@]}" ps --status running -q db)"
+  if [[ -n "$db_id" ]] && docker exec "$db_id" pg_isready -U apf -d apartment_finance >/dev/null 2>&1; then
+    break
+  fi
+  if [[ "$attempt" == "60" ]]; then
+    echo "Database failed to become ready" >&2
+    docker compose "${compose_args[@]}" logs db --tail=100 >&2 || true
+    exit 1
+  fi
+  sleep 2
+done
+
+echo "Running database migrations and idempotent seed..."
+docker compose "${compose_args[@]}" run --rm --no-deps migrate
+docker compose "${compose_args[@]}" run --rm --no-deps seed
+
+echo "Starting the new API and SSR release..."
+if ! docker compose "${compose_args[@]}" up -d --force-recreate --no-deps --remove-orphans api ssr; then
+  echo "Application services failed to start" >&2
   docker compose "${compose_args[@]}" ps -a >&2 || true
-  docker compose "${compose_args[@]}" logs db migrate seed api ssr web --tail=200 >&2 || true
+  docker compose "${compose_args[@]}" logs api ssr --tail=200 >&2 || true
   exit 1
 fi
 
-for service in db api ssr web; do
-  for attempt in $(seq 1 60); do
-    container_id="$(docker compose "${compose_args[@]}" ps --status running -q "$service")"
-    if [[ -n "$container_id" ]]; then
-      break
-    fi
-    if [[ "$attempt" == "60" ]]; then
-      echo "Required service is not running: $service" >&2
-      docker compose "${compose_args[@]}" ps -a >&2 || true
-      docker compose "${compose_args[@]}" logs db migrate seed api ssr web --tail=200 >&2 || true
-      exit 1
-    fi
-    sleep 2
-  done
+for attempt in $(seq 1 60); do
+  if curl -fsS http://127.0.0.1:4010/ready >/dev/null 2>&1 && \
+     docker compose "${compose_args[@]}" exec -T ssr node -e "fetch('http://localhost:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
+    echo "New API and SSR services are healthy"
+    break
+  fi
+  if [[ "$attempt" == "60" ]]; then
+    echo "Application services failed health checks" >&2
+    docker compose "${compose_args[@]}" ps >&2 || true
+    docker compose "${compose_args[@]}" logs api ssr --tail=100 >&2 || true
+    exit 1
+  fi
+  sleep 2
 done
 
+# Replace the edge proxy only after the new upstream services are healthy.
+echo "Switching the web proxy to the new release..."
+docker compose "${compose_args[@]}" up -d --force-recreate --no-deps web
+
 for attempt in $(seq 1 60); do
-  if curl -fsS http://127.0.0.1/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:4010/ready >/dev/null 2>&1; then
+  if curl -fsS http://127.0.0.1/health >/dev/null 2>&1 && \
+     curl -fsS http://127.0.0.1:4010/ready >/dev/null 2>&1; then
     echo "Stack health checks passed"
     docker compose "${compose_args[@]}" ps
     break

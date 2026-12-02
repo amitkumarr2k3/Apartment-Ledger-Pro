@@ -49,6 +49,7 @@ type ChatLink = { to: string; label: string };
 type ChatMessage = { role: "bot" | "user"; text: string; link?: ChatLink };
 
 const CHAT_STORAGE_PREFIX = "boulevardpulse-help-chat";
+const CHAT_STORAGE_KEY = CHAT_STORAGE_PREFIX;
 const CHAT_MESSAGE_LIMIT = 100;
 
 export function restoreChatMessages(raw: string | null): ChatMessage[] | null {
@@ -66,7 +67,7 @@ export function restoreChatMessages(raw: string | null): ChatMessage[] | null {
 function loadStoredMessages(persona: "resident" | "admin"): ChatMessage[] | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(`${CHAT_STORAGE_PREFIX}-${persona}`);
+    const raw = window.localStorage.getItem(CHAT_STORAGE_KEY);
     return restoreChatMessages(raw);
   } catch {
     return null;
@@ -76,7 +77,7 @@ function loadStoredMessages(persona: "resident" | "admin"): ChatMessage[] | null
 function saveStoredMessages(persona: "resident" | "admin", messages: ChatMessage[]) {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(`${CHAT_STORAGE_PREFIX}-${persona}`, JSON.stringify(messages.slice(-CHAT_MESSAGE_LIMIT)));
+    window.localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(messages.slice(-CHAT_MESSAGE_LIMIT)));
   } catch {
     // sessionStorage unavailable, e.g. private browsing -- chat still works, just won't persist
   }
@@ -85,14 +86,14 @@ function saveStoredMessages(persona: "resident" | "admin", messages: ChatMessage
 function clearStoredMessages(persona: "resident" | "admin") {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.removeItem(`${CHAT_STORAGE_PREFIX}-${persona}`);
-    window.sessionStorage.removeItem(`${CHAT_STORAGE_PREFIX}-${persona}`);
+    window.localStorage.removeItem(CHAT_STORAGE_KEY);
+    window.sessionStorage.removeItem(CHAT_STORAGE_KEY);
   } catch {
     // ignore
   }
 }
 
-function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "admin"; currentView: string; onClose: () => void }) {
+function HelpChat({ persona, currentView, pagePath, detailContext, onClose }: { persona: "resident" | "admin"; currentView: string; pagePath: string; detailContext: string; onClose: () => void }) {
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
     const stored = loadStoredMessages(persona);
     if (stored) return stored;
@@ -137,7 +138,7 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
     setTyping(true);
     try {
       const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 30_000);
+      const timeout = window.setTimeout(() => controller.abort(), 135_000);
       let r: Response;
       try {
         r = await fetch("/api/assistant/ask", {
@@ -146,7 +147,7 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
           credentials: "same-origin",
           cache: "no-store",
           signal: controller.signal,
-          body: JSON.stringify({ question: text, currentView }),
+          body: JSON.stringify({ question: text, currentView, pagePath, detailContext }),
         });
       } finally {
         window.clearTimeout(timeout);
@@ -161,8 +162,8 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
       setMessages((prev) => [...prev, {
         role: "bot",
         text: timedOut
-          ? "The connection took too long on this device. Your question is still saved—tap Send again to retry, or ask a shorter question."
-          : "Munshi could not reach the service on this connection. Your question is saved; check your network and retry.",
+          ? "The AI provider took longer than expected. Your question is saved—please retry; Munshi may serve the cached answer immediately."
+          : "Munshi could not reach the service on this connection. Your question is saved; please check your network and retry.",
       }]);
     } finally {
       setTyping(false);
@@ -249,7 +250,7 @@ function HelpChat({ persona, currentView, onClose }: { persona: "resident" | "ad
                       to={m.link.to}
                       className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                     >
-                      Go to {m.link.label} →
+                      {m.link.label} →
                     </Link>
                   )}
                 </div>
@@ -661,7 +662,7 @@ export function PortalShell({
 }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const navigate = useNavigate();
-  const search = useSearch({ strict: false }) as { period?: string; view?: string };
+  const search = useSearch({ strict: false }) as { period?: string; view?: string; head?: string; category?: string; vendor?: string; line?: string };
   // FIX (2026-08-15): default period changed from "Last 12 months" to "fy"
   // (current fiscal year, dynamically computed from today's date via
   // fiscalStartYearFor) -- applies to every persona/role since this is the
@@ -770,6 +771,7 @@ export function PortalShell({
     : section);
 
   const currentViewLabel = navSections.flatMap((s) => s.items).find((it) => it.to === pathname)?.label ?? title;
+  const detailContext = [search.head, search.category, search.vendor, search.line].filter(Boolean).join(" > ");
 
   const personaSections = visibleNavSections.filter((s) => s.tone === persona);
   const personaItems = personaSections.flatMap((s) => s.items);
@@ -1016,7 +1018,7 @@ export function PortalShell({
         locally until the user explicitly uses Clear. */}
     <div className="fixed bottom-3 right-3 sm:bottom-6 sm:right-6 z-50 flex max-w-[calc(100vw-1.5rem)] flex-col items-end gap-3">
       {chatOpen && (
-        <HelpChat persona={isAdmin ? "admin" : "resident"} currentView={currentViewLabel} onClose={() => setChatOpen(false)} />
+        <HelpChat persona={isAdmin ? "admin" : "resident"} currentView={currentViewLabel} pagePath={pathname} detailContext={detailContext} onClose={() => setChatOpen(false)} />
       )}
 
       <Popover open={menuOpen} onOpenChange={setMenuOpen}>

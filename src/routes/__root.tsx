@@ -12,7 +12,7 @@ import {
 } from "@tanstack/react-router";
 import { zodValidator, fallback } from "@tanstack/zod-adapter";
 import { z } from "zod";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { Toaster } from "@/components/ui/sonner";
@@ -119,6 +119,41 @@ const rootSearchSchema = z.object({
 });
 
 function NotFoundComponent() {
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const [recovering, setRecovering] = useState(false);
+  const isDashboardRoute =
+    pathname === "/" ||
+    pathname === "/login" ||
+    pathname.startsWith("/admin/") ||
+    pathname.startsWith("/resident/");
+
+  useEffect(() => {
+    if (!isDashboardRoute) return;
+
+    const retryKey = `apf.route-recovery:${pathname}`;
+    const previousAttempt = Number(window.sessionStorage.getItem(retryKey) ?? "0");
+    if (previousAttempt && Date.now() - previousAttempt < 60_000) return;
+
+    window.sessionStorage.setItem(retryKey, String(Date.now()));
+    setRecovering(true);
+    const timeout = window.setTimeout(() => window.location.reload(), 1_500);
+    return () => window.clearTimeout(timeout);
+  }, [isDashboardRoute, pathname]);
+
+  if (recovering) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background px-4">
+        <div className="max-w-md text-center">
+          <h1 className="text-xl font-semibold text-foreground">Reconnecting to PulseLedger</h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            A new release is coming online. This page will reload automatically
+            when the service is ready.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4">
       <div className="max-w-md text-center">
@@ -281,7 +316,11 @@ function RootComponent() {
   // filenames and the navigation the user was already trying to make
   // completes normally on its own -- no visible error for most users.
   useEffect(() => {
+    const retryKey = "apf.stale-build-reload";
     const onPreloadError = () => {
+      const previousAttempt = Number(window.sessionStorage.getItem(retryKey) ?? "0");
+      if (previousAttempt && Date.now() - previousAttempt < 60_000) return;
+      window.sessionStorage.setItem(retryKey, String(Date.now()));
       window.location.reload();
     };
     window.addEventListener("vite:preloadError", onPreloadError);

@@ -28,6 +28,8 @@ Expense-analysis-2026-2027.xls
 
 Receipt-analysis-2025-2026.xls
 Receipt-analysis-2026-2027.xls
+IncomeAnalysisFY2025-26.xls
+IncomeAnalysisFY2026-27.xls
 Collection & SQFT Report as of Nov26.xlsx
 
 ---
@@ -47,6 +49,10 @@ Run the regression suite from the repository root:
 python -m unittest ETL.test_transform -v
 
 The integration tests copy the available current and backup Excel reports into temporary directories, run the real transformer, and verify mappings, aliases, vendor exclusions, reprocessing, CSV/Excel parity, invalid vendor reports, zero-value filtering, and deterministic output. Source input files and mapping configuration are never modified by the tests.
+
+When ETL runs on Windows and `transactions.xlsx` or `transactions.csv` is open in Excel, the matching workbook is closed without saving before output replacement. Other Excel workbooks are not closed. In container/VM deployments this local Windows integration is unavailable, but atomic output replacement is still used.
+
+The current calendar month is deliberately excluded from generated transactions and is processed when that month has closed. Re-uploading a report first writes a JSON snapshot of the previous rows to `backups/transactions/` (the directory is created automatically), then replaces the previously imported rows from the same stable source dataset. Rows removed from the new report are removed from the database, while other input reports remain untouched. The UI reports the backup path and backed-up row count after import.
 
 ---
 
@@ -74,16 +80,13 @@ config/mapping.yaml
 
 expense_categories:
 
-  Utilities:
-    - BESCOM A Block
-    - BESCOM B Block
+Utilities: - BESCOM A Block - BESCOM B Block
 
 ### Income Category Example
 
 income_categories:
 
-  Facility Rental:
-    - AV room
+Facility Rental: - AV room
 
 ---
 
@@ -91,9 +94,9 @@ income_categories:
 
 vendors:
 
-  AV room:
-      vendor: Residents
-      vendor_kind: individual
+AV room:
+vendor: Residents
+vendor_kind: individual
 
 ---
 
@@ -110,6 +113,8 @@ vendor_kind = individual
 ---
 
 ## Collection and SQFT Rules
+
+Income Analysis workbooks replace `Expected Collection` for overlapping months. This is configured separately under `report_line_item_aliases`; for `income_analysis`, `Maintenance Charge` maps to `Expected Collection` without changing the receipt-report mapping for actual maintenance income.
 
 Collection workbooks are detected by `Collection` or `SQFT` in the filename.
 Supported ledger mappings include:

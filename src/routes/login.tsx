@@ -287,14 +287,15 @@ function LoginPage() {
                     <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> Sending code...</>
                   ) : "Send OTP"}
                 </Button>
-                {/* FIX (2026-08-15): kept short here on purpose -- the fuller
-                    troubleshooting message (spam + registration contact)
-                    lives only on the post-send screen below, where someone
-                    actually waiting for a code that hasn't arrived can act
-                    on it. Showing the same message twice was redundant. */}
-                <p className="text-xs text-muted-foreground">
-                  If OTP is not in Inbox, check Spam/Junk folder.
-                </p>
+                <div className="rounded-lg border border-blue-300 bg-blue-50 px-3 py-2.5 dark:border-blue-800 dark:bg-blue-950/30">
+                  <div className="flex items-start gap-2">
+                    <MailQuestion className="mt-0.5 h-4 w-4 shrink-0 text-blue-700 dark:text-blue-300" />
+                    <div className="space-y-1 text-xs leading-relaxed text-blue-950 dark:text-blue-100">
+                      <p className="font-semibold">OTP can take a few minutes to arrive</p>
+                      <p>Please wait 2–3 minutes and check your email Inbox and Spam/Junk folders before resending.</p>
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -341,15 +342,16 @@ function LoginPage() {
                     or denies status, matching /request-otp's uniform
                     response, so this stays safe from an email-enumeration
                     standpoint. */}
-                <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 mt-1">
-                  <MailQuestion className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
-                  <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-                    Still nothing after a few minutes? Check Spam/Junk, then email{" "}
-                    <a href="mailto:rwa@cgboulevard.com" className="font-semibold underline underline-offset-2">
-                      rwa@cgboulevard.com
-                    </a>{" "}
-                    to confirm your email is registered.
-                  </p>
+                <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 dark:border-amber-800 dark:bg-amber-950/30">
+                  <div className="flex items-start gap-2">
+                    <MailQuestion className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                    <div className="space-y-1 text-xs leading-relaxed text-amber-950 dark:text-amber-100">
+                      <p className="font-semibold">OTP not received?</p>
+                      <p>Check Spam/Junk first. If it still does not arrive, raise a MyGate ticket.</p>
+                      <p><strong>Category:</strong> Finance</p>
+                      <p>Mention your flat number, registered name and email. Resolution normally takes 6–7 days.</p>
+                    </div>
+                  </div>
                 </div>
               </>
             )}

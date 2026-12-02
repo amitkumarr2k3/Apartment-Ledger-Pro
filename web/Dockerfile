@@ -36,6 +36,7 @@ CMD ["node", ".output/server/index.mjs"]
 FROM nginx:1.27-alpine AS web
 RUN rm -rf /usr/share/nginx/html/* /etc/nginx/conf.d/*
 COPY web/templates/default.conf.template /etc/nginx/templates/default.conf.template
+COPY web/maintenance.html /usr/share/nginx/html/maintenance.html
 ENV API_UPSTREAM="http://api:4000"
 ENV SSR_UPSTREAM="http://ssr:3000"
 EXPOSE 80

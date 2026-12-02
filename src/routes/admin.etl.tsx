@@ -45,7 +45,13 @@ function Page() {
   const hasToken = useStoredAuth();
 
   // Fetch ETL sessions — disabled during SSR (no localStorage on server)
-  const { data: sessionsData, isLoading: isLoadingSessions, isFetching: isFetchingSessions, isError: isSessionsError, refetch: refetchSessions } = useQuery({
+  const {
+    data: sessionsData,
+    isLoading: isLoadingSessions,
+    isFetching: isFetchingSessions,
+    isError: isSessionsError,
+    refetch: refetchSessions,
+  } = useQuery({
     queryKey: ["etl-sessions"],
     enabled: hasToken,
     queryFn: async () => {
@@ -86,15 +92,45 @@ function Page() {
         body: formData,
       });
 
-      if (!res.ok) {
-        const error = await res.json();
-        throw new Error(error.message || "Upload failed");
+      const contentType = res.headers.get("content-type") ?? "";
+      const rawBody = await res.text();
+      let payload: Record<string, unknown> | null = null;
+      if (contentType.includes("application/json") && rawBody.trim()) {
+        try {
+          payload = JSON.parse(rawBody);
+        } catch {
+          payload = null;
+        }
       }
 
-      return res.json();
+      if (!res.ok) {
+        const message =
+          typeof payload?.message === "string"
+            ? payload.message
+            : `Upload failed (HTTP ${res.status})`;
+        const details = payload?.error ?? payload?.details;
+        const diagnostic =
+          typeof details === "string"
+            ? details
+            : details != null
+              ? JSON.stringify(details)
+              : rawBody
+                  .replace(/<[^>]*>/g, " ")
+                  .replace(/\s+/g, " ")
+                  .trim()
+                  .slice(0, 500);
+        throw new Error(diagnostic ? `${message}\n${diagnostic}` : message);
+      }
+
+      if (!payload) {
+        throw new Error(
+          `Server returned an invalid non-JSON response (HTTP ${res.status}): ${rawBody.slice(0, 300)}`,
+        );
+      }
+      return payload;
     },
     onSuccess: (data) => {
-      toast.success("ETL process completed successfully!");
+      toast.success(data.message || "ETL process completed successfully!");
       console.log("Upload result:", data);
       setUploadedFiles([]);
       queryClient.invalidateQueries({ queryKey: ["etl-sessions"] });
@@ -127,7 +163,9 @@ function Page() {
         {/* Header */}
         <div>
           <h1 className="text-3xl font-bold">ETL Integration</h1>
-          <p className="text-muted-foreground">Upload and process expense, receipt, collection, and vendor files</p>
+          <p className="text-muted-foreground">
+            Upload and process expense, receipt, income, collection, and vendor files
+          </p>
         </div>
 
         {/* Info Alert */}
@@ -135,8 +173,9 @@ function Page() {
           <Info className="h-4 w-4" />
           <AlertTitle>Automated ETL Processing</AlertTitle>
           <AlertDescription>
-            Upload expense analysis, receipt analysis, collection/SQFT, and vendor list files. The system runs
-            the ETL transform automatically and imports the generated transactions after successful processing.
+            Upload expense analysis, receipt analysis, income analysis, collection/SQFT, and vendor
+            list files. The system runs the ETL transform automatically and imports the generated
+            transactions after successful processing.
           </AlertDescription>
         </Alert>
 
@@ -162,7 +201,11 @@ function Page() {
               <CardHeader>
                 <CardTitle>Upload ETL Files</CardTitle>
                 <CardDescription>
-                  Select files for Expense Analysis, Receipt Analysis, Collection/SQFT Report, and Vendor List
+                  Select files separately for Expense Analysis, Receipt Analysis, Income Analysis,
+                  Collection/SQFT Report, and Vendor List. Re-uploading replaces all previous rows
+                  for that input dataset after backing up prior transaction data. The current
+                  calendar month is always deferred until next month; Income Analysis replaces
+                  overlapping Expected Collection values.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-6">
@@ -213,10 +256,19 @@ function Page() {
                     </CardHeader>
                     <CardContent className="space-y-2 text-sm text-emerald-900">
                       <p>
-                        <strong>Transactions Imported:</strong> {uploadMutation.data.stats?.transactionsImported || 0}
+                        <strong>Backup:</strong> {uploadMutation.data.stats?.backup?.rowCount ?? 0}{" "}
+                        prior transaction row(s) backed up
+                        {uploadMutation.data.stats?.backup?.relativePath
+                          ? ` to ${uploadMutation.data.stats.backup.relativePath}`
+                          : ""}
                       </p>
                       <p>
-                        <strong>Failed Rows:</strong> {uploadMutation.data.stats?.transactionsFailed || 0}
+                        <strong>Transactions Imported:</strong>{" "}
+                        {uploadMutation.data.stats?.transactionsImported || 0}
+                      </p>
+                      <p>
+                        <strong>Failed Rows:</strong>{" "}
+                        {uploadMutation.data.stats?.transactionsFailed || 0}
                       </p>
                       <p>
                         <strong>Session ID:</strong>{" "}
@@ -237,7 +289,9 @@ function Page() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="text-sm text-red-900">
-                      <p>{uploadMutation.error?.message}</p>
+                      <pre className="whitespace-pre-wrap break-words font-sans">
+                        {uploadMutation.error?.message}
+                      </pre>
                     </CardContent>
                   </Card>
                 )}
@@ -252,9 +306,17 @@ function Page() {
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <CardTitle>Processing History</CardTitle>
-                    <CardDescription>Recent ETL sessions are stored in the database and remain available after logout and login</CardDescription>
+                    <CardDescription>
+                      Recent ETL sessions are stored in the database and remain available after
+                      logout and login
+                    </CardDescription>
                   </div>
-                  <Button variant="outline" size="sm" onClick={() => refetchSessions()} disabled={!hasToken || isFetchingSessions}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => refetchSessions()}
+                    disabled={!hasToken || isFetchingSessions}
+                  >
                     {isFetchingSessions ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
                     Refresh
                   </Button>
@@ -265,7 +327,10 @@ function Page() {
                   <Alert variant="destructive">
                     <AlertCircle className="h-4 w-4" />
                     <AlertTitle>Could not load processing history</AlertTitle>
-                    <AlertDescription>Use Refresh to try again. Previously completed ETL sessions remain stored in the database.</AlertDescription>
+                    <AlertDescription>
+                      Use Refresh to try again. Previously completed ETL sessions remain stored in
+                      the database.
+                    </AlertDescription>
                   </Alert>
                 ) : isLoadingSessions ? (
                   <div className="flex justify-center py-8">
@@ -299,8 +364,7 @@ function Page() {
                               <StatusBadge status={session.status} />
                             </TableCell>
                             <TableCell>
-                              {Array.isArray(session.input_files) &&
-                                session.input_files.length}
+                              {Array.isArray(session.input_files) && session.input_files.length}
                             </TableCell>
                             <TableCell>
                               {formatDistanceToNow(new Date(session.created_at), {
@@ -310,7 +374,8 @@ function Page() {
                             <TableCell>
                               {session.status === "partial" ? (
                                 <span className="text-xs text-amber-700">
-                                  {session.committed_rows ?? 0} imported, {session.failed_rows ?? 0} failed of {session.row_count ?? 0}
+                                  {session.committed_rows ?? 0} imported, {session.failed_rows ?? 0}{" "}
+                                  failed of {session.row_count ?? 0}
                                 </span>
                               ) : session.error_message ? (
                                 <span className="text-xs text-red-600">
@@ -366,7 +431,7 @@ function Page() {
 
             <div>
               <h4 className="font-medium text-sm mb-2">Supported File Types</h4>
-              <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-5">
                 <div>
                   <p className="font-medium">Expense Files</p>
                   <p className="text-muted-foreground">Expense analysis sheets</p>
@@ -374,6 +439,10 @@ function Page() {
                 <div>
                   <p className="font-medium">Receipt Files</p>
                   <p className="text-muted-foreground">Receipt analysis sheets</p>
+                </div>
+                <div>
+                  <p className="font-medium">Income Files</p>
+                  <p className="text-muted-foreground">Income analysis reports</p>
                 </div>
                 <div>
                   <p className="font-medium">Collection Files</p>

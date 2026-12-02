@@ -6,11 +6,12 @@ import {
   runETLTransformation,
   readTransformedTransactions,
   getOutputFiles,
+  saveTransactionBackup,
 } from "../etl";
 import { audit } from "../audit";
 import { parse } from "csv-parse/sync";
 
-export const ETLFileKind = z.enum(["expense", "receipt", "collection", "vendor"]);
+export const ETLFileKind = z.enum(["expense", "receipt", "income", "collection", "vendor"]);
 type ETLFileKindValue = z.infer<typeof ETLFileKind>;
 
 export async function routes(app: FastifyInstance) {
@@ -18,7 +19,7 @@ export async function routes(app: FastifyInstance) {
   app.addHook("preHandler", app.requireRole(["admin", "superadmin"]));
 
   /**
-   * Upload ETL files (expense, receipt, collection, vendor)
+   * Upload ETL files (expense, receipt, income, collection, vendor)
    * POST /admin/etl/upload
    * Multipart form with files
    */
@@ -34,12 +35,11 @@ export async function routes(app: FastifyInstance) {
           // Validate field name (should be 'expense', 'receipt', or 'vendor')
           const kind = ETLFileKind.safeParse(part.fieldname);
           if (!kind.success) {
-            return reply
-              .code(400)
-              .send({
-                error: "invalid_file_type",
-                message: "File type must be 'expense', 'receipt', 'collection', or 'vendor'",
-              });
+            return reply.code(400).send({
+              error: "invalid_file_type",
+              message:
+                "File type must be 'expense', 'receipt', 'income', 'collection', or 'vendor'",
+            });
           }
 
           const buffer = await part.toBuffer();
@@ -64,24 +64,22 @@ export async function routes(app: FastifyInstance) {
       const result = await runETLTransformation(inputFiles, sessionId);
 
       if (!result.success) {
-        await audit(
-          {
-            communityId: p.cid,
-            actorUserId: p.sub,
-            actorEmail: p.email,
-            entity: "import_batch",
-            entityId: sessionId,
-            action: "import",
-            after: {
-              sessionId,
-              inputFiles,
-              error: result.error,
-              logs: result.logs,
-            },
-            ip: req.ip,
-            userAgent: req.headers["user-agent"] ?? null,
-          }
-        );
+        await audit({
+          communityId: p.cid,
+          actorUserId: p.sub,
+          actorEmail: p.email,
+          entity: "import_batch",
+          entityId: sessionId,
+          action: "import",
+          after: {
+            sessionId,
+            inputFiles,
+            error: result.error,
+            logs: result.logs,
+          },
+          ip: req.ip,
+          userAgent: req.headers["user-agent"] ?? null,
+        });
 
         return reply.code(400).send({
           success: false,
@@ -99,14 +97,14 @@ export async function routes(app: FastifyInstance) {
         columns: true,
         skip_empty_lines: true,
         trim: true,
-      });
+      }) as Array<Record<string, string>>;
 
       // Create import batch from transformed data
       const importBatch = await pool.query(
         `INSERT INTO import_batches (community_id, filename, kind, uploaded_by, row_count)
          VALUES ($1, $2, $3, $4, $5)
          RETURNING id`,
-        [p.cid, "etl-transformed-transactions.csv", "transactions", p.sub, rows.length]
+        [p.cid, "etl-transformed-transactions.csv", "transactions", p.sub, rows.length],
       );
 
       const importBatchId = importBatch.rows[0].id;
@@ -114,20 +112,28 @@ export async function routes(app: FastifyInstance) {
       // Auto-import the transformed transactions
       let inserted = 0,
         failed = 0;
-      await withTx(async (c) => {
+      const transactionBackup = await withTx(async (c) => {
+        const replacedDatasets = sourceDatasetsForReplacement(rows, inputFiles);
+        const priorRows = await getTransactionsForReplacement(c, p.cid, replacedDatasets, rows);
+        const backup = await saveTransactionBackup(sessionId, replacedDatasets, priorRows);
+        await replaceSourceDatasets(c, p.cid, [
+          ...rows,
+          ...inputFiles.map((filename) => ({ source_dataset: sourceDatasetForFilename(filename) })),
+        ]);
+
         for (let i = 0; i < rows.length; i++) {
           const raw = rows[i];
           await c.query("SAVEPOINT row_sp");
           try {
             await c.query(
               `INSERT INTO import_staging (batch_id, row_no, raw_json) VALUES ($1,$2,$3)`,
-              [importBatchId, i + 1, raw]
+              [importBatchId, i + 1, raw],
             );
 
             // Commit the transaction row
-            await commitTransactionRow(c, p.cid, raw);
+            const committed = await commitTransactionRow(c, p.cid, raw);
             await c.query("RELEASE SAVEPOINT row_sp");
-            inserted++;
+            if (committed) inserted++;
           } catch (e: any) {
             failed++;
             await c.query("ROLLBACK TO SAVEPOINT row_sp");
@@ -137,15 +143,22 @@ export async function routes(app: FastifyInstance) {
                 `INSERT INTO import_staging (batch_id, row_no, raw_json, error)
                  VALUES ($1,$2,$3,$4)
                  ON CONFLICT (batch_id, row_no) DO UPDATE SET error=EXCLUDED.error`,
-                [importBatchId, i + 1, raw, String(e?.message ?? e)]
+                [importBatchId, i + 1, raw, String(e?.message ?? e)],
               );
             } catch {
-              await c.query(
-                `UPDATE import_staging SET error=$1 WHERE batch_id=$2 AND row_no=$3`,
-                [String(e?.message ?? e), importBatchId, i + 1]
-              );
+              await c.query(`UPDATE import_staging SET error=$1 WHERE batch_id=$2 AND row_no=$3`, [
+                String(e?.message ?? e),
+                importBatchId,
+                i + 1,
+              ]);
             }
           }
+        }
+
+        if (replacedDatasets.length > 0 && failed > 0) {
+          throw new Error(
+            `Report replacement aborted because ${failed} transaction row(s) failed; previous data was preserved`,
+          );
         }
 
         await c.query(`UPDATE import_batches SET status=$2 WHERE id=$1`, [
@@ -164,6 +177,7 @@ export async function routes(app: FastifyInstance) {
             after: {
               sessionId,
               inputFiles,
+              backup,
               importBatchId,
               rows: rows.length,
               inserted,
@@ -172,8 +186,9 @@ export async function routes(app: FastifyInstance) {
             ip: req.ip,
             userAgent: req.headers["user-agent"] ?? null,
           },
-          c
+          c,
         );
+        return backup;
       });
 
       await refreshRollups();
@@ -183,8 +198,11 @@ export async function routes(app: FastifyInstance) {
         sessionId,
         batchId: importBatchId,
         importBatchId,
-        message: "ETL process completed and transactions imported",
+        message: transactionBackup
+          ? `ETL completed. ${transactionBackup.rowCount} prior transaction row(s) backed up before replacement.`
+          : "ETL process completed and transactions imported",
         stats: {
+          backup: transactionBackup,
           inputFiles: inputFiles.length,
           outputFiles: result.outputFiles?.length ?? 0,
           transactionsImported: inserted,
@@ -229,7 +247,7 @@ export async function routes(app: FastifyInstance) {
          AND filename = 'etl-transformed-transactions.csv'
        ORDER BY created_at DESC
        LIMIT 50`,
-      [p.cid]
+      [p.cid],
     );
 
     return { sessions: rows };
@@ -257,7 +275,7 @@ export async function routes(app: FastifyInstance) {
          AND id = $2::uuid
          AND kind = 'transactions'
          AND filename = 'etl-transformed-transactions.csv'`,
-      [p.cid, sessionId]
+      [p.cid, sessionId],
     );
 
     if (rows.length === 0) {
@@ -284,11 +302,170 @@ export async function routes(app: FastifyInstance) {
   });
 }
 
+export function sourceDatasetForFilename(filename: string): string {
+  const base = filename.replace(/\.[^.]+$/, "");
+  return base
+    .replace(/_(expense|receipt|income|collection|vendor)_\d+$/i, "")
+    .replace(/[^a-z0-9]+/gi, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase();
+}
+
+export function sourceDatasetsForReplacement(
+  rows: Array<{ source_dataset?: unknown }>,
+  inputFiles: string[] = [],
+): string[] {
+  return [
+    ...new Set(
+      [
+        ...rows.map((row) => String(row.source_dataset ?? "").trim()),
+        ...inputFiles.map(sourceDatasetForFilename),
+      ].filter((dataset) => /^[a-z0-9-]+$/.test(dataset)),
+    ),
+  ];
+}
+
+type ReplacementRow = {
+  date?: unknown;
+  head?: unknown;
+  category?: unknown;
+  vendor?: unknown;
+  line_item?: unknown;
+  amount?: unknown;
+  source_dataset?: unknown;
+  source_ref?: unknown;
+};
+
+export function naturalKeysForRows(rows: ReplacementRow[]) {
+  return rows
+    .filter((row) => row.date && row.head && row.category && row.line_item)
+    .map((row) => ({
+      date: String(row.date),
+      head: String(row.head),
+      category: String(row.category),
+      vendor: String(row.vendor ?? ""),
+      line_item: String(row.line_item),
+    }));
+}
+
+export function legacyRefsForRows(rows: ReplacementRow[]): string[] {
+  return [
+    ...new Set(
+      rows.flatMap((row) => {
+        const sourceRef = String(row.source_ref ?? "").trim();
+        const refs = sourceRef.startsWith("ETL|")
+          ? [sourceRef.slice(sourceRef.indexOf("|", 4) + 1)]
+          : [];
+        if (row.date && row.category && row.line_item && row.amount !== undefined) {
+          refs.push(
+            [
+              String(row.date),
+              String(row.category),
+              String(row.vendor ?? ""),
+              String(row.line_item),
+              String(row.amount),
+            ].join("|"),
+          );
+        }
+        return refs.filter(Boolean);
+      }),
+    ),
+  ];
+}
+
+export async function getTransactionsForReplacement(
+  c: { query: (sql: string, params: unknown[]) => Promise<{ rows: unknown[] }> },
+  communityId: string,
+  sourceDatasets: string[],
+  incomingRows: ReplacementRow[] = [],
+): Promise<unknown[]> {
+  if (sourceDatasets.length === 0 && incomingRows.length === 0) return [];
+  const legacyRefs = legacyRefsForRows(incomingRows);
+  const naturalKeys = naturalKeysForRows(incomingRows);
+  const result = await c.query(
+    `SELECT t.id, t.txn_date, t.period_month, h.kind AS head, c.name AS category,
+            v.name AS vendor, v.kind AS vendor_kind, li.name AS line_item,
+            t.amount_paise, t.direction, t.source, t.source_ref, t.flat_id
+     FROM transactions t
+     JOIN heads h ON h.id=t.head_id
+     JOIN categories c ON c.id=t.category_id
+     LEFT JOIN vendors v ON v.id=t.vendor_id
+     LEFT JOIN line_items li ON li.id=t.line_item_id
+     WHERE t.community_id=$1
+       AND (
+         t.source_ref LIKE ANY($2::text[])
+         OR t.source_ref = ANY($3::text[])
+         OR EXISTS (
+           SELECT 1 FROM jsonb_to_recordset($4::jsonb) incoming(date date, head text, category text, vendor text, line_item text)
+           WHERE t.txn_date=incoming.date
+             AND h.kind::text=incoming.head
+             AND c.name=incoming.category
+             AND COALESCE(v.name, '')=incoming.vendor
+             AND li.name=incoming.line_item
+         )
+       )
+     ORDER BY t.txn_date, t.id`,
+    [
+      communityId,
+      sourceDatasets.map((dataset) => `ETL|${dataset}|%`),
+      legacyRefs,
+      JSON.stringify(naturalKeys),
+    ],
+  );
+  return result.rows;
+}
+
+export async function replaceSourceDatasets(
+  c: { query: (sql: string, params: unknown[]) => Promise<unknown> },
+  communityId: string,
+  rows: ReplacementRow[],
+): Promise<string[]> {
+  const sourceDatasets = sourceDatasetsForReplacement(rows);
+
+  for (const sourceDataset of sourceDatasets) {
+    await c.query(
+      `DELETE FROM transactions
+       WHERE community_id=$1 AND source_ref LIKE $2`,
+      [communityId, `ETL|${sourceDataset}|%`],
+    );
+  }
+
+  const legacyRefs = legacyRefsForRows(rows);
+  if (legacyRefs.length > 0) {
+    await c.query(
+      `DELETE FROM transactions
+       WHERE community_id=$1 AND source_ref = ANY($2::text[])`,
+      [communityId, legacyRefs],
+    );
+  }
+
+  const naturalKeys = naturalKeysForRows(rows);
+  if (naturalKeys.length > 0) {
+    await c.query(
+      `DELETE FROM transactions t
+       USING heads h, categories c
+       WHERE t.community_id=$1
+         AND h.id=t.head_id AND c.id=t.category_id
+         AND EXISTS (
+           SELECT 1 FROM jsonb_to_recordset($2::jsonb) incoming(date date, head text, category text, vendor text, line_item text)
+           WHERE t.txn_date=incoming.date
+             AND h.kind::text=incoming.head
+             AND c.name=incoming.category
+             AND COALESCE((SELECT name FROM vendors WHERE id=t.vendor_id), '')=incoming.vendor
+             AND (SELECT name FROM line_items WHERE id=t.line_item_id)=incoming.line_item
+         )`,
+      [communityId, JSON.stringify(naturalKeys)],
+    );
+  }
+
+  return sourceDatasets;
+}
+
 /**
  * Helper function to commit a transaction row
  * Mirrors the logic from admin.imports.ts
  */
-async function commitTransactionRow(c: any, communityId: string, r: any) {
+async function commitTransactionRow(c: any, communityId: string, r: any): Promise<boolean> {
   // Expected columns: date, head (income|expense), category, vendor?, line_item?, amount, direction (C|D), flat_code?
   const head = await upsert(
     c,
@@ -298,14 +475,14 @@ async function commitTransactionRow(c: any, communityId: string, r: any) {
       communityId,
       r.head,
       r.head_name || r.category_head || (r.direction === "C" ? "Income" : "Expense"),
-    ]
+    ],
   );
 
   const cat = await upsert(
     c,
     `INSERT INTO categories (head_id, name) VALUES ($1,$2)
      ON CONFLICT (head_id, name) DO UPDATE SET name=EXCLUDED.name RETURNING id`,
-    [head, r.category]
+    [head, r.category],
   );
 
   let vendorId: string | null = null;
@@ -317,7 +494,7 @@ async function commitTransactionRow(c: any, communityId: string, r: any) {
       `INSERT INTO vendors (community_id, name, kind)
        VALUES ($1,$2,COALESCE($3::vendor_kind,'company'::vendor_kind))
        ON CONFLICT (community_id, name) DO UPDATE SET kind=EXCLUDED.kind RETURNING id`,
-      [communityId, vendorName, vendorKind === "company" ? "company" : "individual"]
+      [communityId, vendorName, vendorKind === "company" ? "company" : "individual"],
     );
   }
 
@@ -331,7 +508,7 @@ async function commitTransactionRow(c: any, communityId: string, r: any) {
        ON CONFLICT (category_id, COALESCE(vendor_id,'00000000-0000-0000-0000-000000000000'::uuid), name)
        DO UPDATE SET last_seen_month = GREATEST(line_items.last_seen_month, EXCLUDED.last_seen_month)
        RETURNING id`,
-      [cat, vendorId, r.line_item, period]
+      [cat, vendorId, r.line_item, period],
     );
   }
 
@@ -345,17 +522,40 @@ async function commitTransactionRow(c: any, communityId: string, r: any) {
   }
 
   const amountPaise = Math.round(Number(r.amount) * 100);
-  const direction = String(r.direction ?? "D").toUpperCase().trim();
+  const direction = String(r.direction ?? "D")
+    .toUpperCase()
+    .trim();
+
+  if (
+    r.head === "reference" &&
+    String(r.source_ref ?? "").includes("|INCOME-ANALYSIS|") &&
+    lineItemId
+  ) {
+    await c.query(
+      `DELETE FROM transactions
+       WHERE community_id=$1 AND period_month=$2
+         AND head_id=$3 AND category_id=$4 AND line_item_id=$5`,
+      [communityId, period, head, cat, lineItemId],
+    );
+  }
+
   // Use the source_ref from transform.py if present; it is already unique per row.
-  const sourceRef = (r.source_ref ?? "").trim() ||
+  const sourceRef =
+    (r.source_ref ?? "").trim() ||
     `${r.date}|${r.category}|${vendorName}|${r.line_item ?? ""}|${r.amount}`;
 
-  await c.query(
+  const result = await c.query(
     `INSERT INTO transactions
      (community_id, txn_date, period_month, head_id, category_id, vendor_id, line_item_id,
       flat_id, amount_paise, direction, source, source_ref)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'csv',$11)
-     ON CONFLICT (source, source_ref) DO NOTHING`,
+     ON CONFLICT (source, source_ref) DO UPDATE
+     SET txn_date=EXCLUDED.txn_date,
+         period_month=EXCLUDED.period_month,
+         amount_paise=EXCLUDED.amount_paise,
+         direction=EXCLUDED.direction,
+         flat_id=EXCLUDED.flat_id
+     RETURNING (xmax = 0) AS inserted`,
     [
       communityId,
       r.date,
@@ -368,8 +568,9 @@ async function commitTransactionRow(c: any, communityId: string, r: any) {
       amountPaise,
       direction,
       sourceRef,
-    ]
+    ],
   );
+  return result.rows[0]?.inserted === true;
 }
 
 /**

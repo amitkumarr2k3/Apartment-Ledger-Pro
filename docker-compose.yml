@@ -54,6 +54,9 @@ services:
       # your .env file (same pattern as SMTP_USER/SMTP_PASS below), never
       # commit it directly into this file.
       GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_FALLBACK_MODEL: ${GEMINI_FALLBACK_MODEL:-gemini-3.8-flash}
+      ASSISTANT_TIMEOUT_MS: ${ASSISTANT_TIMEOUT_MS:-45000}
       # ── Email / OTP ────────────────────────────────────────────────────────
       # Choose provider: gmail (default) or resend
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-gmail}

@@ -23,6 +23,7 @@ EXPECTED_COLUMNS = [
     "amount",
     "direction",
     "flat_code",
+    "source_dataset",
     "source_ref",
 ]
 
@@ -77,6 +78,12 @@ class TransformIntegrationTests(unittest.TestCase):
                 f"Alias source/target is not categorised: {source} -> {target}",
             )
 
+        for report_type, report_aliases in config.get("report_line_item_aliases", {}).items():
+            self.assertTrue(report_aliases, f"Report alias group is empty: {report_type}")
+            for source, target in report_aliases.items():
+                self.assertTrue(norm(target) in expense_items or norm(target) in income_items or norm(target) in reference_items,
+                                f"Uncategorised report alias: {report_type}: {source} -> {target}")
+
         overlap = set(expense_items) & set(income_items)
         self.assertFalse(overlap, f"Line items mapped as both expense and income: {sorted(overlap)}")
 
@@ -96,6 +103,12 @@ class TransformIntegrationTests(unittest.TestCase):
         self.assertTrue(pd.to_datetime(transactions["date"], format="%Y-%m-%d", errors="coerce").notna().all())
         self.assertTrue(pd.to_numeric(transactions["amount"], errors="coerce").notna().all())
         self.assertFalse((transactions["line_item"].astype(str).str.strip() == "").any())
+        self.assertFalse(transactions["source_dataset"].isna().any())
+        self.assertTrue(
+            transactions["source_ref"].astype(str).str.startswith("ETL|").all()
+        )
+        self.assertFalse(transactions["source_ref"].duplicated().any())
+        self.assertEqual(len(transactions), transactions["source_ref"].nunique())
 
         xlsx = pd.read_excel(self.temp_dir / "output" / "transactions.xlsx", sheet_name="Transactions")
         self.assertEqual(len(xlsx), len(transactions))
@@ -127,6 +140,50 @@ class TransformIntegrationTests(unittest.TestCase):
         for line_item in ("Diesel", "Tools & Stationary"):
             self.assertNotIn("EXOZEN", config_after_run["vendor_candidates"][line_item])
 
+    def test_income_analysis_replaces_expected_collection_per_month(self):
+        income_files = sorted(INPUT_DIR.glob("IncomeAnalysis*.xls*"))
+        if len(income_files) < 2:
+            self.skipTest("IncomeAnalysis source workbooks are local ETL inputs and are not present in this checkout")
+        collection_files = list(INPUT_DIR.glob("*Collection*.xlsx"))
+        transactions = self.run_transform(collection_files + income_files)
+
+        expected = transactions[transactions["line_item"] == "Expected Collection"]
+        self.assertFalse(expected.empty)
+        self.assertEqual(set(expected["head"]), {"reference"})
+        self.assertEqual(set(expected["category"]), {"Expected Collection Reference"})
+        self.assertEqual(set(expected["vendor"]), {"Rate Card"})
+        self.assertTrue(expected["source_ref"].astype(str).str.contains("|INCOME-ANALYSIS|", regex=False).all())
+        self.assertFalse(expected.duplicated(["date", "line_item"]).any())
+
+        expected_amounts = {
+            "2025-09-01": 311129,
+            "2025-10-01": 3227335,
+            "2026-04-01": 2976554.05,
+            "2026-11-01": 2806364,
+        }
+        actual_amounts = expected.set_index("date")["amount"].astype(float).to_dict()
+        for date, amount in expected_amounts.items():
+            self.assertAlmostEqual(actual_amounts[date], amount, places=2)
+
+    def test_current_calendar_month_is_deferred_until_it_closes(self):
+        current = pd.Timestamp.today()
+        previous = (current.replace(day=1) - pd.DateOffset(months=1)).replace(day=1)
+        start_year = current.year if current.month >= 4 else current.year - 1
+        end_year = start_year + 1
+        filename = f"FY{start_year}-{str(end_year)[-2:]} Expense Report_expense_1700000000000.xlsx"
+        workbook = pd.DataFrame([
+            ["Ledgers", previous.strftime("%B"), current.strftime("%B")],
+            ["Diesel", 1250, 2500],
+        ])
+        workbook.to_excel(self.temp_dir / "input" / filename, index=False, header=False)
+        transactions = self.run_transform([])
+        diesel = transactions[transactions["line_item"] == "Diesel"]
+
+        self.assertEqual(len(diesel), 1)
+        self.assertEqual(diesel.iloc[0]["date"], previous.strftime("%Y-%m-%d"))
+        self.assertEqual(float(diesel.iloc[0]["amount"]), 1250)
+        self.assertEqual(diesel.iloc[0]["source_dataset"], f"fy{start_year}-{str(end_year)[-2:]}-expense-report")
+
     def test_equipment_amc_line_items_share_one_category(self):
         transactions = self.run_transform(self.primary_inputs())
         maintenance_items = ["AMC (Lift)", "AMC (AC)", "AMC (DG)", "DG Service"]
@@ -150,12 +207,18 @@ class TransformIntegrationTests(unittest.TestCase):
 
     def test_all_available_backup_input_variants_are_processed(self):
         backups = INPUT_DIR / "File_Backups"
+        all_backup_files = [path for path in backups.rglob("*") if path.is_file()]
         variants = {
-            "old": sorted(path for path in backups.iterdir() if "_Old" in path.name or "as on Aug26" in path.name or path.name.startswith("Vendor")),
-            "latest": sorted(path for path in backups.iterdir() if "_Latest" in path.name or path.name in {
-                "Collection & SQFT Report as of Nov26_org.xlsx",
-                "Collection & SQFT Report as of Nov26.xlsx",
-            } or path.name.startswith("Vendor")),
+            "old": sorted(
+                path for path in all_backup_files
+                if path.parent.name == "Old" or path.name.startswith("Vendor")
+            ),
+            "latest": sorted(
+                path for path in all_backup_files
+                if path.parent == backups and not path.name.startswith("Vendor")
+            ) + sorted(
+                path for path in all_backup_files if path.name.startswith("Vendor")
+            ),
         }
         for name, files in variants.items():
             with self.subTest(variant=name):

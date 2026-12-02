@@ -8,12 +8,15 @@ const INPUT_DIR = path.join(ETL_DIR, "input");
 const PROCESSED_DIR = path.join(ETL_DIR, "processed");
 const OUTPUT_DIR = path.join(ETL_DIR, "output");
 const CONFIG_FILE = path.join(ETL_DIR, "config", "mapping.yaml");
+const BACKUP_DIR = path.join(ETL_DIR, "backups", "transactions");
 
 interface ETLFileUpload {
   filename: string;
   buffer: Buffer;
-  kind: "expense" | "receipt" | "collection" | "vendor";
+  kind: "expense" | "receipt" | "income" | "collection" | "vendor";
 }
+
+let activeTransformation: string | null = null;
 
 interface ETLProcessResult {
   success: boolean;
@@ -33,6 +36,7 @@ export async function initializeETLDirs(): Promise<void> {
     await fs.mkdir(INPUT_DIR, { recursive: true });
     await fs.mkdir(PROCESSED_DIR, { recursive: true });
     await fs.mkdir(OUTPUT_DIR, { recursive: true });
+    await fs.mkdir(BACKUP_DIR, { recursive: true });
   } catch (error) {
     console.error("Failed to initialize ETL directories:", error);
     throw error;
@@ -43,7 +47,7 @@ export async function initializeETLDirs(): Promise<void> {
  * Save uploaded files to input directory
  */
 export async function saveUploadedFiles(
-  files: ETLFileUpload[]
+  files: ETLFileUpload[],
 ): Promise<{ inputFiles: string[]; sessionId: string }> {
   const sessionId = randomUUID();
   const inputFiles: string[] = [];
@@ -70,14 +74,55 @@ export async function saveUploadedFiles(
   }
 }
 
+export async function saveTransactionBackup(
+  sessionId: string,
+  datasets: string[],
+  rows: unknown[],
+): Promise<{ path: string; relativePath: string; rowCount: number }> {
+  await initializeETLDirs();
+  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const filename = `${timestamp}-${sessionId}.json`;
+  const backupPath = path.join(BACKUP_DIR, filename);
+  await fs.writeFile(
+    backupPath,
+    JSON.stringify(
+      {
+        createdAt: new Date().toISOString(),
+        sessionId,
+        sourceDatasets: datasets,
+        rowCount: rows.length,
+        transactions: rows,
+      },
+      null,
+      2,
+    ),
+  );
+  return {
+    path: backupPath,
+    relativePath: path.relative(ETL_DIR, backupPath).replaceAll("\\", "/"),
+    rowCount: rows.length,
+  };
+}
+
 /**
  * Run the Python ETL transformation script
  */
 export async function runETLTransformation(
   inputFiles: string[],
-  sessionId: string
+  sessionId: string,
 ): Promise<ETLProcessResult> {
   const logs: string[] = [];
+  if (activeTransformation) {
+    return {
+      success: false,
+      sessionId,
+      message: "Another ETL transformation is already running",
+      inputFiles,
+      error: `Transformation ${activeTransformation} is still running. Wait for it to finish before retrying.`,
+      logs,
+    };
+  }
+  activeTransformation = sessionId;
 
   return new Promise((resolve) => {
     try {
@@ -116,6 +161,7 @@ export async function runETLTransformation(
             // Get output files
             const outputFiles = await getOutputFiles();
 
+            activeTransformation = null;
             resolve({
               success: true,
               sessionId,
@@ -125,6 +171,7 @@ export async function runETLTransformation(
               logs,
             });
           } else {
+            activeTransformation = null;
             resolve({
               success: false,
               sessionId,
@@ -135,6 +182,7 @@ export async function runETLTransformation(
             });
           }
         } catch (error) {
+          activeTransformation = null;
           resolve({
             success: false,
             sessionId,
@@ -147,6 +195,7 @@ export async function runETLTransformation(
       });
 
       python.on("error", (err) => {
+        activeTransformation = null;
         resolve({
           success: false,
           sessionId,
@@ -157,6 +206,7 @@ export async function runETLTransformation(
         });
       });
     } catch (error) {
+      activeTransformation = null;
       resolve({
         success: false,
         sessionId,
