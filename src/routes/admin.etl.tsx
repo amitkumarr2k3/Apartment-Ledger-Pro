@@ -33,6 +33,13 @@ function authHeader(): HeadersInit {
   return {};
 }
 
+function etlApiUrl(path: string): string {
+  const configuredApi = (import.meta as any).env?.VITE_API_URL as string | undefined;
+  return configuredApi
+    ? `${configuredApi.replace(/\/$/, "")}/admin/etl${path}`
+    : `/api/admin/etl${path}`;
+}
+
 export const Route = createFileRoute("/admin/etl")({
   component: Page,
   head: () => ({ meta: [{ title: "Admin · ETL Integration" }] }),
@@ -58,8 +65,9 @@ function Page() {
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 15_000);
       try {
-        const res = await fetch("/api/admin/etl/sessions", {
+        const res = await fetch(etlApiUrl("/sessions"), {
           headers: authHeader(),
+          credentials: "include",
           signal: controller.signal,
         });
         if (!res.ok) throw new Error(`Failed to fetch processing history (${res.status})`);
@@ -86,11 +94,28 @@ function Page() {
         formData.append(kind, file);
       }
 
-      const res = await fetch("/api/admin/etl/upload", {
-        method: "POST",
-        headers: authHeader(),
-        body: formData,
-      });
+      const uploadBytes = uploadedFiles.reduce((total, { file }) => total + file.size, 0);
+      if (uploadBytes > 100 * 1024 * 1024) {
+        throw new Error(
+          `Selected files total ${(uploadBytes / 1024 / 1024).toFixed(1)} MB. The ETL upload limit is 100 MB.`,
+        );
+      }
+
+      let res: Response;
+      try {
+        res = await fetch(etlApiUrl("/upload"), {
+          method: "POST",
+          headers: authHeader(),
+          credentials: "include",
+          body: formData,
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        throw new Error(
+          `The browser could not receive the ETL upload response (${(uploadBytes / 1024 / 1024).toFixed(1)} MB total). ` +
+            `Check the API logs before retrying because processing may already have started. ${detail}`,
+        );
+      }
 
       const contentType = res.headers.get("content-type") ?? "";
       const rawBody = await res.text();
@@ -263,9 +288,15 @@ function Page() {
                           : ""}
                       </p>
                       <p>
-                        <strong>Transactions Reconciled:</strong>{" "}
+                        <strong>ETL Transactions Reconciled:</strong>{" "}
                         {uploadMutation.data.stats?.transactionsImported || 0} of{" "}
                         {uploadMutation.data.stats?.inputRows || 0}
+                      </p>
+                      <p>
+                        <strong>Transactions in database:</strong>{" "}
+                        {uploadMutation.data.stats?.databaseRows ?? 0} (
+                        {uploadMutation.data.stats?.etlRows ?? 0} ETL, {" "}
+                        {uploadMutation.data.stats?.otherRows ?? 0} manual/other)
                       </p>
                       <p>
                         <strong>Failed Rows:</strong>{" "}

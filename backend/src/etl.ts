@@ -1,9 +1,24 @@
 import { spawn } from "child_process";
-import { promises as fs } from "fs";
+import { existsSync, promises as fs } from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
 
-const ETL_DIR = path.join(__dirname, "..", "..", "ETL");
+function resolveETLDir(): string {
+  if (process.env.ETL_DIR) return path.resolve(process.env.ETL_DIR);
+
+  const candidates = [
+    path.resolve(process.cwd(), "ETL"),
+    path.resolve(process.cwd(), "..", "ETL"),
+    path.resolve(__dirname, "..", "..", "ETL"),
+    path.resolve(__dirname, "..", "..", "..", "ETL"),
+  ];
+
+  return (
+    candidates.find((candidate) => existsSync(path.join(candidate, "transform.py"))) ?? candidates[0]
+  );
+}
+
+const ETL_DIR = resolveETLDir();
 const INPUT_DIR = path.join(ETL_DIR, "input");
 const PROCESSED_DIR = path.join(ETL_DIR, "processed");
 const OUTPUT_DIR = path.join(ETL_DIR, "output");

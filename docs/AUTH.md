@@ -107,22 +107,31 @@ Set `--sheet <name>` when the resident list is on a different worksheet.
 
 ## One-time user cleanup in production
 
-The backend production image includes `pg_dump`. Run this once from a shell in
-the API container before importing the final workbook. It first creates a full
-custom-format database backup, refuses to proceed unless the retained account
-is a real `superadmin`, and then transactionally deletes every other
-`users`/`allowed_emails` record while clearing old flat owner emails:
+The backend production image includes `pg_dump`. Run this once before importing
+the final resident workbook. The command creates a full custom-format backup,
+ensures `admin@cgboulevard.com` exists as the sole login-enabled Super Admin
+(copying the password and identity from `admin@example.com` only when the
+canonical target is missing), and then transactionally deletes every other
+`users`/`allowed_emails` record while
+clearing old flat owner emails:
 
 ```sh
-mkdir -p /backups
-KEEP_SUPERADMIN_EMAIL=admin@cgboulevard.com \
-BACKUP_DIR=/backups \
-npm run cleanup:users
+cd ~/deploy
+COMPOSE_PROJECT_NAME=rfp_nxtgen docker compose \
+  -f docker-compose.yml -f docker-compose.images.yml \
+  -f docker-compose.prod.yml -f docker-compose.https.yml \
+  run --rm --no-deps \
+  -e KEEP_SUPERADMIN_EMAIL=admin@cgboulevard.com \
+  -e SOURCE_SUPERADMIN_EMAIL=admin@example.com \
+  -e BACKUP_DIR=/app/ETL/backups/users-cleanup \
+  api node dist/scripts/cleanup-users.js
 ```
 
-Mount `/backups` to persistent storage so the backup survives container
-replacement. The command prints the backup path and deletion counts. The
-corresponding SQL inside the transaction is equivalent to:
+Use the existing Compose project name shown by the live database container;
+replace `rfp_nxtgen` if necessary. The backup is stored in the host-mounted
+`~/deploy/ETL/backups/users-cleanup` directory. The command rolls back all
+database changes unless the final retained account passes the Super Admin
+safety check. The corresponding deletion inside the transaction is equivalent to:
 
 ```sql
 BEGIN;

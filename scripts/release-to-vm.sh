@@ -25,7 +25,7 @@ Optional:
   --tag <tag>               Image tag (default: YYYYmmdd-HHMMSS)
   --mode <local|prod>       local=HTTP base compose, prod=prod+https overlays (default: local)
   --env-file <path>         Env file to copy as .env on VM (default: .env)
-  --project-name <name>     Docker Compose project name on VM (default: apartment-ledger-pro)
+  --project-name <name>     Docker Compose project name on VM (default: detect existing; rfp_nxtgen for first deploy)
   --remote-dir <dir>        Remote deploy directory under HOME (default: deploy)
   --skip-build              Reuse existing release-<tag>.tar, skip local build
 
@@ -44,7 +44,7 @@ KEY=""
 TAG="$(date +%Y%m%d-%H%M%S)"
 MODE="local"
 ENV_FILE=".env"
-PROJECT_NAME="apartment-ledger-pro"
+PROJECT_NAME=""
 REMOTE_DIR="deploy"
 SKIP_BUILD="false"
 
@@ -86,7 +86,7 @@ if [[ "$MODE" != "local" && "$MODE" != "prod" ]]; then
   exit 1
 fi
 
-if [[ ! "$PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+if [[ -n "$PROJECT_NAME" && ! "$PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
   echo "Invalid --project-name '$PROJECT_NAME'." >&2
   echo "Use only lowercase letters, digits, hyphens, and underscores; start with a letter or digit." >&2
   exit 1
@@ -160,6 +160,31 @@ RELEASE_TAR="release-${TAG}.tar"
 SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=accept-new)
 RSYNC_SSH_CMD=$(printf 'ssh -i %q -o StrictHostKeyChecking=accept-new' "$KEY")
 
+if [[ -z "$PROJECT_NAME" ]]; then
+  echo "Resolving existing Docker Compose database project on VM..."
+  existing_db_projects="$(ssh "${SSH_OPTS[@]}" "$HOST" "docker ps -a --filter label=com.docker.compose.service=db --format '{{.Label \"com.docker.compose.project\"}}' | sed '/^$/d' | sort -u")"
+  project_count="$(printf '%s\n' "$existing_db_projects" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [[ "$project_count" == "1" ]]; then
+    PROJECT_NAME="$existing_db_projects"
+    echo "Reusing existing Compose project '$PROJECT_NAME' and its pgdata volume."
+  elif [[ "$project_count" == "0" ]]; then
+    orphan_pgdata="$(ssh "${SSH_OPTS[@]}" "$HOST" "docker volume ls -q --filter label=com.docker.compose.volume=pgdata")"
+    if [[ -n "$orphan_pgdata" ]]; then
+      echo "Refusing automatic first deployment because existing pgdata volumes have no active database container:" >&2
+      printf '%s\n' "$orphan_pgdata" >&2
+      echo "Identify the production volume and pass the matching --project-name; no volume was changed." >&2
+      exit 1
+    fi
+    PROJECT_NAME="rfp_nxtgen"
+    echo "No existing database project found; using '$PROJECT_NAME' for first deployment."
+  else
+    echo "Multiple existing Docker Compose database projects were found:" >&2
+    printf '%s\n' "$existing_db_projects" >&2
+    echo "Pass the production --project-name explicitly. Refusing to choose a database volume." >&2
+    exit 1
+  fi
+fi
+
 COMPOSE_ARGS="-f docker-compose.yml -f docker-compose.images.yml"
 if [[ "$MODE" == "prod" ]]; then
   COMPOSE_ARGS+=" -f docker-compose.prod.yml -f docker-compose.https.yml"
@@ -191,12 +216,16 @@ scp "${SSH_OPTS[@]}" \
   docker-compose.prod.yml \
   docker-compose.https.yml \
   "$HOST:~/$REMOTE_DIR/"
-rsync -a --delete --checksum --no-owner --no-group -e "$RSYNC_SSH_CMD" \
+rsync -a --checksum --no-owner --no-group -e "$RSYNC_SSH_CMD" \
   "ETL/transform.py" \
   "ETL/README.md" \
   "ETL/requirements.txt" \
-  "ETL/config/mapping.yaml" \
   "$HOST:~/$REMOTE_DIR/ETL/"
+rsync -a --checksum --no-owner --no-group -e "$RSYNC_SSH_CMD" \
+  "ETL/config/mapping.yaml" \
+  "$HOST:~/$REMOTE_DIR/ETL/config/"
+ssh "${SSH_OPTS[@]}" "$HOST" "rm -f \"\$HOME/$REMOTE_DIR/ETL/mapping.yaml\""
+ssh "${SSH_OPTS[@]}" "$HOST" "test -f \"\$HOME/$REMOTE_DIR/ETL/transform.py\" && test -f \"\$HOME/$REMOTE_DIR/ETL/config/mapping.yaml\""
 rsync -a --delete --checksum --no-owner --no-group -e "$RSYNC_SSH_CMD" "web/" "$HOST:~/$REMOTE_DIR/web/"
 rsync -a --checksum --no-owner --no-group -e "$RSYNC_SSH_CMD" "scripts/db-cleanup.sh" "$HOST:~/$REMOTE_DIR/hk_scripts/"
 rsync -a --checksum --no-owner --no-group -e "$RSYNC_SSH_CMD" "scripts/vm_housekeeping.sh" "$HOST:~/$REMOTE_DIR/hk_scripts/"
@@ -220,6 +249,29 @@ if [[ "$MODE" == "prod" ]]; then
   compose_args+=(-f docker-compose.prod.yml -f docker-compose.https.yml)
 fi
 
+active_app_projects="$(docker ps -a --filter label=com.docker.compose.service=db --format '{{.Label "com.docker.compose.project"}}' | sed '/^$/d' | sort -u | tr '\n' ' ')"
+if [[ -n "$active_app_projects" ]]; then
+  for existing_project in $active_app_projects; do
+    if [[ "$existing_project" != "$PROJECT_NAME" ]]; then
+      echo "Refusing to switch Compose projects during a production release." >&2
+      echo "Requested project: $PROJECT_NAME" >&2
+      echo "Existing database project(s): $active_app_projects" >&2
+      echo "Reuse the existing --project-name so the original database volume remains attached." >&2
+      exit 1
+    fi
+  done
+fi
+
+target_db_id="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT_NAME" --filter "label=com.docker.compose.service=db")"
+if [[ -z "$target_db_id" ]]; then
+  orphan_pgdata="$(docker volume ls -q --filter label=com.docker.compose.volume=pgdata)"
+  if [[ -n "$orphan_pgdata" ]]; then
+    echo "Refusing deployment: database volumes exist, but no database container belongs to project '$PROJECT_NAME'." >&2
+    printf 'Existing pgdata volumes:\n%s\n' "$orphan_pgdata" >&2
+    exit 1
+  fi
+fi
+
 # Mark the currently running proxy for maintenance before replacing any app
 # service. The marker is local to the old container, so it disappears when the
 # healthy replacement web container starts. On a first deployment there is no
@@ -228,6 +280,9 @@ web_id="$(docker compose "${compose_args[@]}" ps --status running -q web)"
 if [[ -n "$web_id" ]]; then
   docker exec "$web_id" sh -c 'touch /usr/share/nginx/html/maintenance.enabled' || true
 fi
+
+# Never remove containers from another Compose project. Its pgdata volume may contain production data.
+
 
 # MailHog is a retired development-only service and is removed without taking
 # down the live application stack.
@@ -276,11 +331,46 @@ for attempt in $(seq 1 60); do
   sleep 2
 done
 
+echo "Checking that the selected database is not a fresh seed beside older volumes..."
+db_volume="$(docker inspect "$db_id" --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}')"
+alternate_pgdata="$(docker volume ls -q --filter label=com.docker.compose.volume=pgdata | grep -vFx "$db_volume" || true)"
+if [[ -n "$alternate_pgdata" ]]; then
+  database_fingerprint="$(docker compose "${compose_args[@]}" exec -T db psql -X -U apf -d apartment_finance -At -F '|' -c "SELECT (SELECT count(*) FROM allowed_emails), (SELECT count(*) FROM users), (SELECT count(*) FROM transactions);" | tr -d '\r')"
+  IFS='|' read -r email_count user_count transaction_count <<< "$database_fingerprint"
+  if [[ "$email_count" =~ ^[0-9]+$ && "$user_count" =~ ^[0-9]+$ && "$email_count" -le 3 && "$user_count" -le 1 ]]; then
+    echo "Refusing release: attached volume '$db_volume' appears to contain only the original demo accounts, while older pgdata volumes exist:" >&2
+    printf '%s\n' "$alternate_pgdata" >&2
+    echo "Identify and restore the production volume before deploying. No database changes were made." >&2
+    exit 1
+  fi
+fi
+
+echo "Creating pre-migration database backup..."
+backup_dir="$HOME/$REMOTE_DIR/backups/releases/$TAG"
+mkdir -p "$backup_dir"
+chmod 700 "$backup_dir"
+backup_file="$backup_dir/database.sql.gz"
+if [[ -e "$backup_file" ]]; then
+  echo "Refusing to overwrite existing release database backup: $backup_file" >&2
+  exit 1
+fi
+umask 077
+docker compose "${compose_args[@]}" exec -T db pg_dump -U apf -d apartment_finance --clean --if-exists --no-owner | gzip -9 > "$backup_file"
+gzip -t "$backup_file"
+[[ -s "$backup_file" ]] || { echo "Database backup is empty; refusing migration" >&2; exit 1; }
+echo "Database backup created: $backup_file"
+
 echo "Running database migrations and idempotent seed..."
 docker compose "${compose_args[@]}" run --rm --no-deps migrate
 docker compose "${compose_args[@]}" run --rm --no-deps seed
 
 echo "Starting the new API and SSR release..."
+for service in api ssr; do
+  old_ids="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT_NAME" --filter "label=com.docker.compose.service=$service")"
+  if [[ -n "$old_ids" ]]; then
+    docker rm -f $old_ids >/dev/null
+  fi
+done
 if ! docker compose "${compose_args[@]}" up -d --force-recreate --no-deps --remove-orphans api ssr; then
   echo "Application services failed to start" >&2
   docker compose "${compose_args[@]}" ps -a >&2 || true
@@ -303,10 +393,41 @@ for attempt in $(seq 1 60); do
   sleep 2
 done
 
+# Verify Compose resolved the exact images loaded from this release before
+# switching the public edge proxy. Reusing an old tag must not silently serve
+# an old frontend bundle.
+for service in api ssr; do
+  container_id="$(docker compose "${compose_args[@]}" ps -q "$service")"
+  repository="apf-${service}"
+  [[ "$service" == "api" ]] && repository="apf-backend"
+  expected_image="$(docker image inspect "${repository}:${TAG}" --format '{{.Id}}')"
+  running_image="$(docker inspect "$container_id" --format '{{.Image}}')"
+  if [[ "$expected_image" != "$running_image" ]]; then
+    echo "Refusing frontend switch: $service is not running ${repository}:${TAG}" >&2
+    exit 1
+  fi
+done
+
 # Replace the edge proxy only after the new upstream services are healthy.
 echo "Switching the web proxy to the new release..."
+old_web_ids="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT_NAME" --filter "label=com.docker.compose.service=web")"
+if [[ -n "$old_web_ids" ]]; then
+  docker rm -f $old_web_ids >/dev/null
+fi
 docker compose "${compose_args[@]}" up -d --force-recreate --no-deps web
 web_id="$(docker compose "${compose_args[@]}" ps --status running -q web)"
+expected_web_image="$(docker image inspect "apf-web:${TAG}" --format '{{.Id}}')"
+running_web_image="$(docker inspect "$web_id" --format '{{.Image}}')"
+if [[ "$expected_web_image" != "$running_web_image" ]]; then
+  echo "Refusing release success: web is not running apf-web:${TAG}" >&2
+  exit 1
+fi
+expected_frontend_build="$(docker inspect "$web_id" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
+served_frontend_build="$(curl -fsS http://127.0.0.1/frontend-build-id.txt)"
+if [[ "$served_frontend_build" != "$expected_frontend_build" ]]; then
+  echo "Refusing release success: frontend build mismatch ($served_frontend_build != $expected_frontend_build)" >&2
+  exit 1
+fi
 if [[ -n "$web_id" ]]; then
   docker exec "$web_id" rm -f /usr/share/nginx/html/maintenance.enabled >/dev/null 2>&1 || true
 fi
@@ -317,6 +438,7 @@ for attempt in $(seq 1 60); do
      curl -fsS http://127.0.0.1:4010/ready >/dev/null 2>&1; then
     echo "Stack health checks passed"
     docker compose "${compose_args[@]}" ps
+    docker compose "${compose_args[@]}" images
     break
   fi
   if [[ "$attempt" == "60" ]]; then

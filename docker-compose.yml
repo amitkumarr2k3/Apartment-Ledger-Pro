@@ -79,6 +79,7 @@ services:
       SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-admin@cgboulevard.com}
       AUTH_ENABLED: "true"
       NODE_ENV: ${NODE_ENV:-development}
+      ETL_DIR: /app/ETL
     volumes:
       - ./ETL:/app/ETL
     ports: ["4010:4000"]

@@ -3,7 +3,12 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { Client } from "pg";
 
-const KEEP_EMAIL = (process.env.KEEP_SUPERADMIN_EMAIL ?? "admin@cgboulevard.com").trim().toLowerCase();
+const KEEP_EMAIL = (process.env.KEEP_SUPERADMIN_EMAIL ?? "admin@cgboulevard.com")
+  .trim()
+  .toLowerCase();
+const SOURCE_EMAIL = (process.env.SOURCE_SUPERADMIN_EMAIL ?? "admin@example.com")
+  .trim()
+  .toLowerCase();
 
 function requireDatabaseUrl(): string {
   const databaseUrl = process.env.DATABASE_URL;
@@ -27,22 +32,81 @@ function createBackup(databaseUrl: string): string {
   return backupPath;
 }
 
-export async function cleanupUsers(databaseUrl: string, keepEmail: string) {
+export async function cleanupUsers(databaseUrl: string, keepEmail: string, sourceEmail = SOURCE_EMAIL) {
   const client = new Client({ connectionString: databaseUrl });
   await client.connect();
   try {
     await client.query("BEGIN");
-    const kept = await client.query(`SELECT id, email FROM users WHERE lower(email)=$1`, [keepEmail]);
-    const whitelist = await client.query(`SELECT email, role FROM allowed_emails WHERE lower(email)=$1`, [keepEmail]);
-    if (kept.rowCount !== 1 || whitelist.rowCount !== 1 || whitelist.rows[0].role !== "superadmin") {
-      throw new Error(`Refusing to delete: ${keepEmail} must exist as both a user and superadmin whitelist entry.`);
+
+    let kept = await client.query(`SELECT id, email, password_hash FROM users WHERE lower(email)=$1`, [keepEmail]);
+    let whitelist = await client.query(`SELECT email, role FROM allowed_emails WHERE lower(email)=$1`, [keepEmail]);
+
+    if (kept.rowCount !== 1 || whitelist.rowCount !== 1 || !kept.rows[0].password_hash) {
+      if (!sourceEmail || sourceEmail === keepEmail) {
+        throw new Error(
+          `Refusing to delete: ${keepEmail} must exist as a complete superadmin account, or provide a different SOURCE_SUPERADMIN_EMAIL.`,
+        );
+      }
+
+      const source = await client.query(
+        `SELECT id, community_id, email, name, password_hash
+           FROM users
+          WHERE lower(email)=$1`,
+        [sourceEmail],
+      );
+      if (source.rowCount !== 1 || !source.rows[0].password_hash) {
+        throw new Error(
+          `Refusing to delete: source superadmin ${sourceEmail} is missing or has no password, and ${keepEmail} is incomplete.`,
+        );
+      }
+
+      const sourceWhitelist = await client.query(
+        `SELECT community_id, role, flat_id, name, invited_by
+           FROM allowed_emails
+          WHERE lower(email)=$1`,
+        [sourceEmail],
+      );
+      if (sourceWhitelist.rowCount !== 1 || sourceWhitelist.rows[0].role !== "superadmin") {
+        throw new Error(`Refusing to delete: ${sourceEmail} is not a whitelisted superadmin.`);
+      }
+
+      await client.query(
+        `INSERT INTO users (community_id, email, name, password_hash)
+         VALUES ($1,$2,$3,$4)
+         ON CONFLICT (email) DO UPDATE
+           SET community_id=EXCLUDED.community_id,
+               name=COALESCE(users.name, EXCLUDED.name),
+               password_hash=COALESCE(users.password_hash, EXCLUDED.password_hash)`,
+        [source.rows[0].community_id, keepEmail, source.rows[0].name ?? "Super Admin", source.rows[0].password_hash],
+      );
+      await client.query(
+        `INSERT INTO allowed_emails (email, community_id, role, flat_id, name, invited_by)
+         VALUES ($1,$2,'superadmin',NULL,$3,$4)
+         ON CONFLICT (email) DO UPDATE
+           SET community_id=EXCLUDED.community_id,
+               role='superadmin',
+               flat_id=NULL,
+               name=COALESCE(allowed_emails.name, EXCLUDED.name),
+               invited_by='system',
+               revoked_at=NULL`,
+        [keepEmail, sourceWhitelist.rows[0].community_id, sourceWhitelist.rows[0].name ?? "Super Admin", "system"],
+      );
+
+      kept = await client.query(`SELECT id, email, password_hash FROM users WHERE lower(email)=$1`, [keepEmail]);
+      whitelist = await client.query(`SELECT email, role FROM allowed_emails WHERE lower(email)=$1`, [keepEmail]);
+    }
+
+    if (kept.rowCount !== 1 || whitelist.rowCount !== 1 || !kept.rows[0].password_hash) {
+      throw new Error(`Refusing to delete: ${keepEmail} must exist as a complete login-enabled whitelist entry.`);
     }
 
     const keepUserId = kept.rows[0].id;
+    await client.query(`DELETE FROM user_roles WHERE user_id=$1`, [keepUserId]);
+    await client.query(
+      `INSERT INTO user_roles (user_id, role) VALUES ($1,'superadmin'),($1,'admin') ON CONFLICT DO NOTHING`,
+      [keepUserId],
+    );
 
-    // Move non-user-facing historical ownership to the retained account so
-    // restrictive foreign keys do not recreate the removed users or block
-    // the one-time purge. Authentication and resident traces are removed.
     await client.query(`UPDATE transactions SET created_by=$1 WHERE created_by IS DISTINCT FROM $1 AND created_by IS NOT NULL`, [keepUserId]);
     await client.query(`UPDATE import_batches SET uploaded_by=$1 WHERE uploaded_by IS DISTINCT FROM $1 AND uploaded_by IS NOT NULL`, [keepUserId]);
     await client.query(`UPDATE audited_reports SET uploaded_by=$1 WHERE uploaded_by IS DISTINCT FROM $1 AND uploaded_by IS NOT NULL`, [keepUserId]);
@@ -54,11 +118,28 @@ export async function cleanupUsers(databaseUrl: string, keepEmail: string) {
     const allowedDeleted = (await client.query(`DELETE FROM allowed_emails WHERE lower(email)<>$1 RETURNING email`, [keepEmail])).rowCount ?? 0;
     await client.query(`UPDATE flats SET owner_email=NULL WHERE lower(COALESCE(owner_email,''))<>$1`, [keepEmail]);
     const usersDeleted = (await client.query(`DELETE FROM users WHERE lower(email)<>$1 RETURNING id`, [keepEmail])).rowCount ?? 0;
-    await client.query(`DELETE FROM user_roles WHERE user_id=$1`, [keepUserId]);
-    await client.query(`INSERT INTO user_roles (user_id, role) VALUES ($1,'superadmin'),($1,'admin') ON CONFLICT DO NOTHING`, [keepUserId]);
     await client.query(`UPDATE allowed_emails SET role='superadmin', revoked_at=NULL, invited_by='system' WHERE lower(email)=$1`, [keepEmail]);
+
+    const finalCheck = await client.query(
+      `SELECT
+         (SELECT count(*)::int FROM users) AS users,
+         (SELECT count(*)::int FROM allowed_emails) AS allowed,
+         EXISTS (
+           SELECT 1 FROM users u
+           JOIN user_roles ur ON ur.user_id=u.id
+           JOIN allowed_emails ae ON lower(ae.email)=lower(u.email)
+           WHERE lower(u.email)=$1 AND u.password_hash IS NOT NULL
+             AND ae.role='superadmin' AND ae.revoked_at IS NULL
+             AND ur.role='superadmin'
+         ) AS superadmin_ready`,
+      [keepEmail],
+    );
+    if (finalCheck.rows[0].users !== 1 || finalCheck.rows[0].allowed !== 1 || !finalCheck.rows[0].superadmin_ready) {
+      throw new Error("Refusing to commit: final superadmin safety check failed.");
+    }
+
     await client.query("COMMIT");
-    return { keepEmail, keptUserId: keepUserId, allowedDeleted, usersDeleted };
+    return { keepEmail, sourceEmail, keptUserId: keepUserId, allowedDeleted, usersDeleted };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -69,10 +150,10 @@ export async function cleanupUsers(databaseUrl: string, keepEmail: string) {
 
 async function main() {
   const databaseUrl = requireDatabaseUrl();
-  console.log(`Preparing one-time cleanup; preserving only ${KEEP_EMAIL}`);
+  console.log(`Preparing one-time cleanup; preserving ${KEEP_EMAIL}; source account: ${SOURCE_EMAIL}`);
   const backupPath = createBackup(databaseUrl);
   console.log(`Backup complete: ${backupPath}`);
-  const result = await cleanupUsers(databaseUrl, KEEP_EMAIL);
+  const result = await cleanupUsers(databaseUrl, KEEP_EMAIL, SOURCE_EMAIL);
   console.log(JSON.stringify({ backupPath, ...result }, null, 2));
 }
 

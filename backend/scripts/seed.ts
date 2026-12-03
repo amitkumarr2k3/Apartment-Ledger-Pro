@@ -73,7 +73,7 @@ async function main() {
   try {
     const existing = await c.query(`SELECT id FROM communities LIMIT 1`);
     if (existing.rowCount) {
-      console.log("Seed data already present — refreshing superadmin credentials only");
+      console.log("Seed data already present — refreshing the canonical superadmin credentials only");
       await ensureSuperadmin(c, existing.rows[0].id);
       await c.query("COMMIT");
       await c.end();

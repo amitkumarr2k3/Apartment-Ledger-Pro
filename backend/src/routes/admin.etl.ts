@@ -114,12 +114,9 @@ export async function routes(app: FastifyInstance) {
         failed = 0;
       const transactionBackup = await withTx(async (c) => {
         const replacedDatasets = sourceDatasetsForReplacement(rows, inputFiles);
-        const priorRows = await getTransactionsForReplacement(c, p.cid, replacedDatasets, rows);
+        const priorRows = await getETLTransactionsForReplacement(c, p.cid);
         const backup = await saveTransactionBackup(sessionId, replacedDatasets, priorRows);
-        await replaceSourceDatasets(c, p.cid, [
-          ...rows,
-          ...inputFiles.map((filename) => ({ source_dataset: sourceDatasetForFilename(filename) })),
-        ]);
+        await replaceAllETLTransactions(c, p.cid);
 
         for (let i = 0; i < rows.length; i++) {
           const raw = rows[i];
@@ -155,7 +152,7 @@ export async function routes(app: FastifyInstance) {
           }
         }
 
-        if (replacedDatasets.length > 0 && failed > 0) {
+        if (failed > 0) {
           throw new Error(
             `Report replacement aborted because ${failed} transaction row(s) failed; previous data was preserved`,
           );
@@ -212,6 +209,15 @@ export async function routes(app: FastifyInstance) {
 
       await refreshRollups();
 
+      const databaseCounts = await pool.query(
+        `SELECT COUNT(*)::int AS database_rows,
+                COUNT(*) FILTER (WHERE source='csv')::int AS etl_rows,
+                COUNT(*) FILTER (WHERE source IS DISTINCT FROM 'csv')::int AS other_rows
+           FROM transactions
+          WHERE community_id=$1`,
+        [p.cid],
+      );
+
       return reply.send({
         success: true,
         sessionId,
@@ -227,6 +233,9 @@ export async function routes(app: FastifyInstance) {
           outputFiles: result.outputFiles?.length ?? 0,
           transactionsImported: inserted,
           transactionsFailed: failed,
+          databaseRows: databaseCounts.rows[0].database_rows,
+          etlRows: databaseCounts.rows[0].etl_rows,
+          otherRows: databaseCounts.rows[0].other_rows,
         },
         logs: result.logs,
       });
@@ -433,6 +442,38 @@ export async function getTransactionsForReplacement(
     ],
   );
   return result.rows;
+}
+
+export async function getETLTransactionsForReplacement(
+  c: { query: (sql: string, params: unknown[]) => Promise<{ rows: unknown[] }> },
+  communityId: string,
+): Promise<unknown[]> {
+  const result = await c.query(
+    `SELECT t.id, t.txn_date, t.period_month, h.kind AS head, c.name AS category,
+            v.name AS vendor, v.kind AS vendor_kind, li.name AS line_item,
+            t.amount_paise, t.direction, t.source, t.source_ref, t.flat_id
+     FROM transactions t
+     JOIN heads h ON h.id=t.head_id
+     JOIN categories c ON c.id=t.category_id
+     LEFT JOIN vendors v ON v.id=t.vendor_id
+     LEFT JOIN line_items li ON li.id=t.line_item_id
+     WHERE t.community_id=$1 AND t.source='csv'
+     ORDER BY t.txn_date, t.id`,
+    [communityId],
+  );
+  return result.rows;
+}
+
+export async function replaceAllETLTransactions(
+  c: { query: (sql: string, params: unknown[]) => Promise<{ rowCount?: number }> },
+  communityId: string,
+): Promise<number> {
+  const result = await c.query(
+    `DELETE FROM transactions
+     WHERE community_id=$1 AND source='csv'`,
+    [communityId],
+  );
+  return result.rowCount ?? 0;
 }
 
 export async function replaceSourceDatasets(

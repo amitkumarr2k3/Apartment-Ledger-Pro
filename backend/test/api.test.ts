@@ -68,6 +68,36 @@ describe("health", () => {
   });
 });
 
+describe("development CORS", () => {
+  it("allows credentialed ETL requests from another localhost port", async () => {
+    const res = await app.inject({
+      method: "OPTIONS",
+      url: "/api/admin/etl/upload",
+      headers: {
+        origin: "http://localhost:8080",
+        "access-control-request-method": "POST",
+      },
+    });
+
+    expect(res.statusCode).toBe(204);
+    expect(res.headers["access-control-allow-origin"]).toBe("http://localhost:8080");
+    expect(res.headers["access-control-allow-credentials"]).toBe("true");
+  });
+
+  it("rejects unconfigured external origins", async () => {
+    const res = await app.inject({
+      method: "OPTIONS",
+      url: "/api/admin/etl/upload",
+      headers: {
+        origin: "https://untrusted.example",
+        "access-control-request-method": "POST",
+      },
+    });
+
+    expect(res.headers["access-control-allow-origin"]).not.toBe("https://untrusted.example");
+  });
+});
+
 describe("authentication", () => {
   const protectedRoutes = [
     "/api/dashboard/monthly-totals",
@@ -682,6 +712,28 @@ describe("ETL source replacement", () => {
       COMMUNITY,
       ["D|Utilities|Vendor|Diesel|2026-11", "2026-11-01|Utilities|Vendor|Diesel|1000"],
     ]);
+  });
+
+  it("backs up and replaces every ETL transaction while preserving other sources", async () => {
+    const { replaceAllETLTransactions, getETLTransactionsForReplacement } =
+      await import("../src/routes/admin.etl");
+    const prior = [{ id: "stale-etl-row", source: "csv" }];
+    const backupClient = {
+      query: vi.fn().mockResolvedValue({ rows: prior }),
+    };
+    expect(await getETLTransactionsForReplacement(backupClient, COMMUNITY)).toEqual(prior);
+    expect(backupClient.query).toHaveBeenCalledWith(expect.stringContaining("t.source='csv'"), [
+      COMMUNITY,
+    ]);
+
+    const deleteClient = {
+      query: vi.fn().mockResolvedValue({ rowCount: 736 }),
+    };
+    expect(await replaceAllETLTransactions(deleteClient, COMMUNITY)).toBe(736);
+    expect(deleteClient.query).toHaveBeenCalledWith(
+      expect.stringMatching(/DELETE FROM transactions[\s\S]*source='csv'/),
+      [COMMUNITY],
+    );
   });
 
   it("deletes prior rows once per valid source dataset", async () => {

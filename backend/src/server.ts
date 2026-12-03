@@ -24,7 +24,11 @@ import { routes as annotationRoutes } from "./routes/annotations";
 import { pool } from "./db";
 
 export async function buildApp() {
-  const app = Fastify({ logger: { level: process.env.LOG_LEVEL || "info" } });
+  const app = Fastify({
+    logger: { level: process.env.LOG_LEVEL || "info" },
+    bodyLimit: 100 * 1024 * 1024,
+    requestTimeout: 15 * 60 * 1000,
+  });
   const isProd = (process.env.NODE_ENV || "development").toLowerCase() === "production";
   const allowedOrigins = (process.env.CORS_ORIGIN || "")
     .split(",")
@@ -39,7 +43,23 @@ export async function buildApp() {
   }
 
   await app.register(cors, {
-    origin: corsOrigins,
+    origin(origin, callback) {
+      if (!origin || corsOrigins.includes(origin)) return callback(null, true);
+      try {
+        const requestHost = new URL(origin).hostname;
+        const localOriginAllowed = corsOrigins.some((allowedOrigin) => {
+          const allowedHost = new URL(allowedOrigin).hostname;
+          return (
+            (requestHost === "localhost" || requestHost === "127.0.0.1" || requestHost === "::1") &&
+            requestHost === allowedHost
+          );
+        });
+        if (localOriginAllowed) return callback(null, true);
+      } catch {
+        // Invalid origins are rejected below.
+      }
+      callback(null, false);
+    },
     credentials: true,
   });
 
@@ -59,7 +79,9 @@ export async function buildApp() {
 
   await app.register(rateLimit, { max: 200, timeWindow: "1 minute" });
 
-  await app.register(multipart, { limits: { fileSize: 10 * 1024 * 1024 } });
+  await app.register(multipart, {
+    limits: { fileSize: 10 * 1024 * 1024, files: 20, parts: 100 },
+  });
   await registerAuth(app);
 
   // Liveness — process is up. No DB check, cheap.

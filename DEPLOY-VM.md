@@ -190,8 +190,11 @@ This creates a tar containing:
 From local machine:
 
 ```bash
+ssh azureuser@<VM_PUBLIC_IP> 'mkdir -p ~/deploy/ETL/config ~/deploy/ETL/input ~/deploy/ETL/output'
 scp release-2026.09.08.tar azureuser@<VM_PUBLIC_IP>:~/deploy/
 scp docker-compose.yml docker-compose.images.yml docker-compose.prod.yml docker-compose.https.yml .env azureuser@<VM_PUBLIC_IP>:~/deploy/
+scp ETL/transform.py ETL/README.md ETL/requirements.txt azureuser@<VM_PUBLIC_IP>:~/deploy/ETL/
+scp ETL/config/mapping.yaml azureuser@<VM_PUBLIC_IP>:~/deploy/ETL/config/
 ```
 
 #### C3. Load and run images on VM

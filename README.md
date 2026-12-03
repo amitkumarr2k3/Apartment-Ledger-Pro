@@ -56,8 +56,11 @@ This builds and packs:
 ### 2. Copy bundle + runtime files to VM
 
 ~~~bash
+ssh azureuser@<VM_IP> 'mkdir -p ~/deploy/ETL/config ~/deploy/ETL/input ~/deploy/ETL/output'
 scp release-2026.09.08.tar azureuser@<VM_IP>:~/deploy/
 scp docker-compose.yml docker-compose.images.yml docker-compose.prod.yml docker-compose.https.yml .env azureuser@<VM_IP>:~/deploy/
+scp ETL/transform.py ETL/README.md ETL/requirements.txt azureuser@<VM_IP>:~/deploy/ETL/
+scp ETL/config/mapping.yaml azureuser@<VM_IP>:~/deploy/ETL/config/
 ~~~
 
 ### 3. Load and run on VM
@@ -84,8 +87,8 @@ Important:
 - `APP_IMAGE_TAG` must match the tag used during image build.
 - With image-only mode, Compose does not build on VM.
 - Keep `.env` on VM updated for DOMAIN, APP_URL, CORS_ORIGIN, JWT_SECRET and SUPERADMIN_PASSWORD.
-- During `release-to-vm.sh`, if `db` already exists on the VM, only `api`, `ssr`, and `web` are updated; Postgres is left running with existing data/volume.
-- Keep the same Compose project name on every release (default: `apartment-ledger-pro`) so the existing stack is updated instead of creating a second stack.
+- During `release-to-vm.sh`, if `db` already exists on the VM, only `api`, `ssr`, and `web` are updated; Postgres is left running with existing data/volume. Migrations preserve the user ID and password while replacing the legacy `admin@example.com` identity with `admin@cgboulevard.com`.
+- Omit `--project-name` for normal releases: the script detects the existing database Compose project and reuses its `pgdata` volume. If no database project exists, but old `*_pgdata` volumes do, it stops and requires recovery review instead of creating a parallel database.
 
 ### 4. One-command release (build + copy + load + up)
 
@@ -95,7 +98,7 @@ Important:
   --key ~/.ssh/apf_vm \
   --tag 2026.09.08 \
   --env-file .env.prod \
-  --project-name apartment-ledger-pro \
+  --project-name rfp_nxtgen \
   --mode prod
 ~~~
 

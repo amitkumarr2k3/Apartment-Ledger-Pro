@@ -12,7 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { inr, months12, expenseTree, incomeTree, type TxnRow } from "@/lib/finance-mock";
 import { useAdminTransactions, type AdminTxnRow } from "@/lib/hooks";
-import { Pencil, Plus, Trash2, Search, ChevronLeft, ChevronRight } from "lucide-react";
+import { Pencil, Plus, Trash2, Search, ChevronLeft, ChevronRight, Download } from "lucide-react";
 import { toast } from "sonner";
 import { ProcurementInfo } from "@/components/procurement-info";
 
@@ -92,13 +92,14 @@ function Inner() {
   const [q, setQ] = useState("");
   const [month, setMonth] = useState<string>("period");
   const [head, setHead] = useState<string>("all");
+  const [source, setSource] = useState<string>("all");
   const [pageSize, setPageSize] = useState<number>(50);
   const [page, setPage] = useState<number>(1);
   // Reset to page 1 whenever a filter or the page size changes, so you never
   // land on an out-of-range page after narrowing results.
   useEffect(() => {
     setPage(1);
-  }, [q, month, head, pageSize]);
+  }, [q, month, head, source, pageSize]);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<AdminTxnRow | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
@@ -110,22 +111,30 @@ function Inner() {
 
   const filtered = useMemo(() => {
     return rows.filter((r) => {
-      if (/^accounting adjustments?$/i.test(r.category)) return false;
       if (month === "period" && !activeLabels.includes(r.month)) return false;
       if (month !== "all" && month !== "period" && r.month !== month) return false;
       if (head !== "all" && r.head !== head) return false;
+      if (source === "etl" && r.source !== "csv") return false;
+      if (source === "other" && r.source === "csv") return false;
       if (q) {
         const s = q.toLowerCase();
         if (![r.category, r.vendor ?? "", r.lineItem, r.notes ?? ""].some((x) => x.toLowerCase().includes(s))) return false;
       }
       return true;
     }).sort((a, b) => (a.date < b.date ? 1 : -1));
-  }, [rows, q, month, head, activeLabels]);
+  }, [rows, q, month, head, source, activeLabels]);
 
   const totals = useMemo(() => {
     const inc = filtered.filter((r) => r.head === "income").reduce((s, r) => s + r.amount, 0);
     const exp = filtered.filter((r) => r.head === "expense").reduce((s, r) => s + r.amount, 0);
-    return { inc, exp, net: inc - exp, count: filtered.length };
+    return {
+      inc,
+      exp,
+      net: inc - exp,
+      count: filtered.length,
+      etlCount: filtered.filter((r) => r.source === "csv").length,
+      otherCount: filtered.filter((r) => r.source !== "csv").length,
+    };
   }, [filtered]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
@@ -147,6 +156,51 @@ function Inner() {
   }
   function authHeadersObj(): Record<string, string> {
     return {};
+  }
+
+  function downloadCsv() {
+    const escapeCell = (value: unknown) => {
+      let text = value == null ? "" : String(value);
+      if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+      return `"${text.replaceAll('"', '""')}"`;
+    };
+    const header = [
+      "ID",
+      "Date",
+      "Period Month",
+      "Head",
+      "Direction",
+      "Category",
+      "Vendor",
+      "Line Item",
+      "Flat",
+      "Amount INR",
+      "Source",
+      "Notes",
+    ];
+    const records = filtered.map((r) => [
+      r.id,
+      r.date,
+      r.month,
+      r.head,
+      r.direction,
+      r.category,
+      r.vendor ?? "",
+      r.lineItem,
+      r.flat ?? "",
+      r.amount.toFixed(2),
+      r.source,
+      r.notes ?? "",
+    ]);
+    const csv = [header, ...records].map((record) => record.map(escapeCell).join(",")).join("\r\n");
+    const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `transactions-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+    toast.success(`Downloaded ${filtered.length} transaction(s)`);
   }
 
   async function save() {
@@ -203,12 +257,17 @@ function Inner() {
         <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <CardTitle className="text-base">All transactions</CardTitle>
-            <CardDescription>Filter by month/head. Full CRUD — every action is captured in the audit trail.</CardDescription>
+            <CardDescription>All categories, including accounting adjustments. Full CRUD — every action is captured in the audit trail.</CardDescription>
           </div>
-          <Button size="sm" onClick={startCreate}><Plus className="h-4 w-4 mr-1" /> New transaction</Button>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" onClick={downloadCsv} disabled={filtered.length === 0}>
+              <Download className="h-4 w-4 mr-1" /> Download CSV ({filtered.length})
+            </Button>
+            <Button size="sm" onClick={startCreate}><Plus className="h-4 w-4 mr-1" /> New transaction</Button>
+          </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-2 sm:grid-cols-4">
+          <div className="grid gap-2 sm:grid-cols-5">
             <div className="relative sm:col-span-2">
               <Search className="h-3.5 w-3.5 absolute left-2.5 top-2.5 text-muted-foreground" />
               <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search category / vendor / line item" className="pl-8 h-9" />
@@ -231,10 +290,20 @@ function Inner() {
                 <SelectItem value="income">Income</SelectItem>
               </SelectContent>
             </Select>
+            <Select value={source} onValueChange={setSource}>
+              <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All sources</SelectItem>
+                <SelectItem value="etl">ETL only</SelectItem>
+                <SelectItem value="other">Manual/other only</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
 
-          <div className="grid gap-2 sm:grid-cols-4 text-sm">
-            <Stat label="Rows" value={totals.count.toString()} />
+          <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6 text-sm">
+            <Stat label="All rows" value={totals.count.toString()} />
+            <Stat label="ETL rows" value={totals.etlCount.toString()} />
+            <Stat label="Other rows" value={totals.otherCount.toString()} />
             <Stat label="Income" value={inr(totals.inc)} tone="emerald" />
             <Stat label="Expense" value={inr(totals.exp)} tone="rose" />
             <Stat label="Net" value={inr(totals.net)} tone={totals.net >= 0 ? "emerald" : "rose"} />

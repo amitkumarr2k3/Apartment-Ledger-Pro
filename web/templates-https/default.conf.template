@@ -36,13 +36,10 @@ server {
 # ── Port 443: TLS termination + reverse proxy ─────────────────────────────────
 server {
   listen 443 ssl;
-  http2 on;
   server_name ${DOMAIN};
 
-  # nginx's own default (1MB) was silently rejecting audited-report PDF
-  # uploads (413) before they ever reached the Fastify API, which already
-  # allows up to 10MB via @fastify/multipart. Match/exceed that here.
-  client_max_body_size 15m;
+  # Match the Fastify aggregate multipart limit.
+  client_max_body_size 100m;
 
   # Let's Encrypt certificate paths (managed by certbot on the host).
   ssl_certificate     /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
@@ -74,6 +71,11 @@ server {
     return 200 '{"ok":true,"service":"web"}';
   }
 
+  location = /frontend-build-id.txt {
+    root /usr/share/nginx/html;
+    add_header Cache-Control "no-store" always;
+  }
+
   # Fastify API
   location /api/ {
     proxy_pass $api_upstream;
@@ -83,9 +85,11 @@ server {
     proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto  https;
     proxy_connect_timeout 30s;
-    proxy_send_timeout 300s;
-    proxy_read_timeout 300s;
-    client_max_body_size 50m;
+    proxy_send_timeout 900s;
+    proxy_read_timeout 900s;
+    client_body_timeout 900s;
+    proxy_request_buffering off;
+    proxy_buffering off;
   }
 
   # TanStack Start SSR (everything else)
@@ -104,6 +108,7 @@ server {
     proxy_set_header Upgrade            $http_upgrade;
     proxy_set_header Connection         "upgrade";
     proxy_read_timeout 60s;
+    add_header Cache-Control "no-store, max-age=0" always;
   }
 
   location = /maintenance.html {

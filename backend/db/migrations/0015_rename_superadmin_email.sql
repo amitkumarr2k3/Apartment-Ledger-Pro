@@ -1,8 +1,6 @@
--- Rename the legacy bootstrap Super Admin email. This preserves the user ID,
--- password, roles, audit history, and ownership relationships. If the target
--- user already exists (for example after a manual account creation), transfer
--- its Super Admin configuration through the seed script instead; do not
--- overwrite or delete either account here.
+-- Replace the legacy bootstrap administrator identity while preserving its
+-- user ID, password, roles, audit history, and ownership relationships. Seed
+-- subsequently enforces the canonical Super Admin credentials.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM users WHERE lower(email) = 'admin@cgboulevard.com') THEN
