@@ -91,7 +91,7 @@ export async function routes(app: FastifyInstance) {
       }
 
       // Read the transformed transactions CSV
-      const csvBuffer = await readTransformedTransactions();
+      const csvBuffer = await readTransformedTransactions(sessionId);
       const csvText = csvBuffer.toString("utf-8");
       const rows = parse(csvText, {
         columns: true,

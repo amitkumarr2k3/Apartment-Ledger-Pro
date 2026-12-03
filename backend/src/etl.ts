@@ -143,11 +143,13 @@ export async function runETLTransformation(
     try {
       // Check if Python script exists
       const scriptPath = path.join(ETL_DIR, "transform.py");
+      const pythonExecutable = process.env.PYTHON_EXECUTABLE || "python3";
 
-      const python = spawn("python3", [scriptPath], {
+      const python = spawn(pythonExecutable, [scriptPath], {
         cwd: ETL_DIR,
         env: {
           ...process.env,
+          ETL_SESSION_ID: sessionId,
           PYTHONUNBUFFERED: "1",
         },
       });
@@ -288,9 +290,14 @@ export async function getOutputFiles(): Promise<string[]> {
 /**
  * Read the transformed transactions CSV
  */
-export async function readTransformedTransactions(): Promise<Buffer> {
+export async function readTransformedTransactions(sessionId?: string): Promise<Buffer> {
   try {
-    const csvPath = path.join(OUTPUT_DIR, "transactions.csv");
+    const safeSessionId =
+      sessionId && /^[a-zA-Z0-9-]+$/.test(sessionId) ? sessionId : undefined;
+    const csvPath = path.join(
+      OUTPUT_DIR,
+      safeSessionId ? `transactions-${safeSessionId}.csv` : "transactions.csv",
+    );
     return await fs.readFile(csvPath);
   } catch (error) {
     console.error("Error reading transformed transactions:", error);

@@ -755,6 +755,29 @@ describe("ETL source replacement", () => {
 });
 
 describe("ETL upload kinds", () => {
+  it("authenticates and parses a real multipart upload request", async () => {
+    const boundary = "----etl-browser-regression";
+    const payload =
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="other"; filename="probe.xls"\r\n` +
+      `Content-Type: application/vnd.ms-excel\r\n\r\n` +
+      `probe\r\n` +
+      `--${boundary}--\r\n`;
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/admin/etl/upload",
+      headers: {
+        ...superadmin(),
+        "content-type": `multipart/form-data; boundary=${boundary}`,
+      },
+      payload,
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: "invalid_file_type" });
+  });
+
   it("accepts income input alongside expense, receipt, collection, and vendor", async () => {
     const { ETLFileKind } = await import("../src/routes/admin.etl");
     for (const kind of ["expense", "receipt", "income", "collection", "vendor"]) {

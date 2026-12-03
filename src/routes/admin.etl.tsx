@@ -34,10 +34,7 @@ function authHeader(): HeadersInit {
 }
 
 function etlApiUrl(path: string): string {
-  const configuredApi = (import.meta as any).env?.VITE_API_URL as string | undefined;
-  return configuredApi
-    ? `${configuredApi.replace(/\/$/, "")}/admin/etl${path}`
-    : `/api/admin/etl${path}`;
+  return `/api/admin/etl${path}`;
 }
 
 export const Route = createFileRoute("/admin/etl")({
@@ -67,7 +64,7 @@ function Page() {
       try {
         const res = await fetch(etlApiUrl("/sessions"), {
           headers: authHeader(),
-          credentials: "include",
+          credentials: "same-origin",
           signal: controller.signal,
         });
         if (!res.ok) throw new Error(`Failed to fetch processing history (${res.status})`);
@@ -106,7 +103,7 @@ function Page() {
         res = await fetch(etlApiUrl("/upload"), {
           method: "POST",
           headers: authHeader(),
-          credentials: "include",
+          credentials: "same-origin",
           body: formData,
         });
       } catch (error) {

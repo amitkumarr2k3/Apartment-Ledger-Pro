@@ -14,8 +14,10 @@ INPUT_DIR = "input"
 PROCESSED_DIR = "processed"
 CONFIG_FILE = "config/mapping.yaml"
 
-OUTPUT_CSV = "output/transactions.csv"
-OUTPUT_XLSX = "output/transactions.xlsx"
+etl_session_id = re.sub(r"[^a-zA-Z0-9-]", "", os.environ.get("ETL_SESSION_ID", ""))
+output_stem = f"transactions-{etl_session_id}" if etl_session_id else "transactions"
+OUTPUT_CSV = f"output/{output_stem}.csv"
+OUTPUT_XLSX = f"output/{output_stem}.xlsx"
 
 Path(PROCESSED_DIR).mkdir(exist_ok=True)
 Path("output").mkdir(exist_ok=True)
@@ -1082,17 +1084,24 @@ foreach ($target in $targets) {{
 
 
 def replace_output(temp_path, output_path):
+    replace_error = None
     for attempt in range(5):
         try:
             os.replace(temp_path, output_path)
             return
-        except PermissionError:
+        except PermissionError as error:
+            replace_error = error
             if attempt == 0:
                 close_output_in_excel(output_path)
-            if attempt == 4:
-                temp_path.unlink(missing_ok=True)
-                raise
-            time.sleep(0.25)
+            if attempt < 4:
+                time.sleep(0.25)
+
+    try:
+        output_path.unlink(missing_ok=True)
+        os.replace(temp_path, output_path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise replace_error
 
 
 # Export atomically so a UI download cannot observe a partially written file.
